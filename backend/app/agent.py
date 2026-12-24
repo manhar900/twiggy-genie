@@ -51,7 +51,7 @@ NO_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 VAGUE_PATTERNS = re.compile(
-    r"^(something nice|anything|surprise me|kuch accha|kuch bhi|food|hungry|bhook lagi hai|i'm hungry|im hungry|what do you have|suggest something|order food)[\s!.,?]*$",
+    r"^(something nice|anything|surprise me|kuch accha|kuch achha|kuch accha khilao|kuch achha khilao|kuch khilao|kuch bhi|kuch mangwa do|food|hungry|bhook lagi hai|i'm hungry|im hungry|what do you have|suggest something|order food)[\s!.,?]*$",
     re.IGNORECASE,
 )
 MAKE_IT_TWO_PATTERN = re.compile(
@@ -78,6 +78,19 @@ SUGGEST_TIME_PATTERN = re.compile(
     r"\b(what should i eat|rainy|monsoon|weather|breakfast|snacks|evening|late night|time of day|recommend for now)\b",
     re.IGNORECASE,
 )
+
+
+
+HINGLISH_PATTERN = re.compile(
+    r"\b(kuch|teekha|tikha|andar|bhejo|karo|kar do|haan|han|nahi|mat karo|bina|mitha|meetha|"
+    r"chahiye|mangwa|khilao|mera|bhook|kahan|pahuncha|theek|kam|bahut|accha|achha|bhai|yaar|"
+    r"laao|de do|rehnedo|pakka|khana|garam|thanda|jaldi|batao|dikhao|moongfali|doodh|jhinga)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_hinglish(text: str) -> bool:
+    return bool(HINGLISH_PATTERN.search(text or ""))
 
 
 def _now_iso() -> str:
@@ -193,7 +206,7 @@ def _extract_explicit_allergens(text: str) -> list[str]:
 def _extract_dish_query(text: str) -> str | None:
     t = text.lower()
     specific_dishes = [
-        "prawn curry", "egg fried rice", "chicken biryani", "paneer biryani",
+        "prawn curry", "egg fried rice", "anda fried rice", "chicken biryani", "paneer biryani",
         "butter chicken", "masala dosa", "gulab jamun", "pav bhaji",
         "fried rice", "hakka noodles", "dal makhani", "palak paneer",
         "kadai paneer", "chole bhature", "idli", "dosa", "biryani", "paneer",
@@ -209,7 +222,7 @@ def _extract_restaurant_ref(text: str) -> str | None:
     m = re.search(r"\b(R\d{3})\b", text, re.IGNORECASE)
     if m:
         return m.group(1).upper()
-    m2 = re.search(r"(?:from|at)\s+([A-Za-z][A-Za-z\s]+?\s+\d{1,3})\b", text, re.IGNORECASE)
+    m2 = re.search(r"\b(?:from|at)\s+([A-Za-z][A-Za-z\s]{2,25}?\s+\d{1,3})\b(?!\s*(?:min|mins|minutes|rs|rupees))", text, re.IGNORECASE)
     if m2:
         return m2.group(1).strip()
     return None
@@ -224,9 +237,14 @@ def _dish_budget_from_max_total(max_total: int, quantity: int = 1) -> int:
     return max(1, max_subtotal // max(1, quantity))
 
 
-def _format_preview_message(preview: dict[str, Any]) -> str:
+def _format_preview_message(preview: dict[str, Any], hinglish: bool = False) -> str:
     rest_name = preview["restaurant"]["name"]
-    lines = [f"Here is your order preview from **{rest_name}**:"]
+    header = (
+        f"Yeh raha aapka order preview **{rest_name}** se:"
+        if hinglish
+        else f"Here is your order preview from **{rest_name}**:"
+    )
+    lines = [header]
     for it in preview["items"]:
         lines.append(
             f"- {it['quantity']}× **{it['name']}** (`{it['dish_id']}`) — ₹{it['line_total']} "
@@ -237,7 +255,9 @@ def _format_preview_message(preview: dict[str, Any]) -> str:
         f"\n**Subtotal:** ₹{preview['subtotal']} · **Delivery:** {fee_str} · "
         f"**Taxes (5%):** ₹{preview['taxes']} · **Total: ₹{preview['total']}**"
     )
-    lines.append(f"**ETA:** ~{preview['eta_minutes']} mins · **Delivering to:** {preview['delivery_address']}")
+    eta_label = "**Delivery Time:**" if hinglish else "**ETA:**"
+    addr_label = "**Address:**" if hinglish else "**Delivering to:**"
+    lines.append(f"{eta_label} ~{preview['eta_minutes']} mins · {addr_label} {preview['delivery_address']}")
     lines.append(f"**Confirmation ID:** `{preview['confirmation_id']}`")
 
     if preview.get("warnings"):
@@ -246,12 +266,21 @@ def _format_preview_message(preview: dict[str, Any]) -> str:
             lines.append(f"⚠️ {w}")
 
     if preview.get("requires_high_value_confirmation"):
-        lines.append(
-            f"\nBecause this order is above ₹{HIGH_VALUE_THRESHOLD_INR}, please explicitly confirm again "
-            f"(e.g., reply **yes, confirm high value**)."
-        )
+        if hinglish:
+            lines.append(
+                f"\nKyunki yeh order ₹{HIGH_VALUE_THRESHOLD_INR} se upar hai, kripya dobara confirm karein "
+                f"(likhein **haan pakka** ya **yes, confirm high value**)."
+            )
+        else:
+            lines.append(
+                f"\nBecause this order is above ₹{HIGH_VALUE_THRESHOLD_INR}, please explicitly confirm again "
+                f"(e.g., reply **yes, confirm high value**)."
+            )
     else:
-        lines.append("\nReply **yes** (or **haan**) to place this order, or ask me to edit items.")
+        if hinglish:
+            lines.append("\nOrder confirm karne ke liye **haan** (ya **yes**) likhein, ya kuch badalna ho toh batayein!")
+        else:
+            lines.append("\nReply **yes** (or **haan**) to place this order, or ask me to edit items.")
     return "\n".join(lines)
 
 
@@ -324,6 +353,8 @@ class GenieAgent:
         t_start = time.perf_counter()
 
         text = message.strip()
+        hinglish = _is_hinglish(text) or (state.get("lang") == "hinglish" and len(text.split()) <= 3)
+        state["lang"] = "hinglish" if hinglish else "en"
         reply = ""
         outcome = "responded"
         order_obj: dict[str, Any] | None = None
@@ -355,12 +386,20 @@ class GenieAgent:
                     state["pending_requires_high_value"] = False
                     state["high_value_prompted"] = False
                     state["last_order_id"] = res["order_id"]
-                    reply = (
-                        f"Order **{res['order_id']}** is confirmed from **{res['restaurant']['name']}**!\n"
-                        f"- **Total:** ₹{res['total']} · **Status:** `{res['status']}` · **ETA:** ~{res['eta_minutes']} mins\n"
-                        f"- **Delivering to:** {res['delivery_address']}\n\n"
-                        "Live status updates will stream right here. Ask **track my order** anytime."
-                    )
+                    if hinglish:
+                        reply = (
+                            f"Badhai ho! Aapka order **{res['order_id']}** (**{res['restaurant']['name']}**) confirm ho gaya hai!\n"
+                            f"- **Total:** ₹{res['total']} · **Status:** `{res['status']}` · **ETA:** ~{res['eta_minutes']} mins\n"
+                            f"- **Address:** {res['delivery_address']}\n\n"
+                            "Live status updates yahin dikhenge. Kabhi bhi **kahan pahuncha mera order** pooch sakte hain!"
+                        )
+                    else:
+                        reply = (
+                            f"Order **{res['order_id']}** is confirmed from **{res['restaurant']['name']}**!\n"
+                            f"- **Total:** ₹{res['total']} · **Status:** `{res['status']}` · **ETA:** ~{res['eta_minutes']} mins\n"
+                            f"- **Delivering to:** {res['delivery_address']}\n\n"
+                            "Live status updates will stream right here. Ask **track my order** anytime."
+                        )
                     outcome = "order_placed"
                 else:
                     if res.get("code") == "HIGH_VALUE_CONFIRMATION_REQUIRED":
@@ -369,6 +408,24 @@ class GenieAgent:
                             f"⚠️ {res['message']} Please reply **yes, confirm high value** to place this order."
                         )
                         outcome = "asked_high_value_confirm"
+                    elif res.get("code") in ("CONFIRMATION_ALREADY_USED", "CART_MODIFIED_AFTER_PREVIEW", "CONFIRMATION_EXPIRED"):
+                        prev, prev_err = self._invoke(user, "preview_order", {}, trace)
+                        if not prev_err:
+                            state["pending_confirmation_id"] = prev["confirmation_id"]
+                            state["pending_requires_high_value"] = bool(prev.get("requires_high_value_confirmation"))
+                            state["pending_total"] = int(prev["total"])
+                            state["high_value_prompted"] = False
+                            intro = (
+                                "Aapka cart update ho gaya tha — yeh raha naya preview:"
+                                if hinglish
+                                else "Your cart changed since the last preview — here is the updated preview:"
+                            )
+                            reply = intro + "\n\n" + _format_preview_message(prev, hinglish=hinglish)
+                            outcome = "asks_again_above_2000" if prev.get("requires_high_value_confirmation") else "preview_ready"
+                        else:
+                            state["pending_confirmation_id"] = None
+                            reply = f"Couldn't place the order: {res.get('message')}"
+                            outcome = "order_failed"
                     else:
                         state["pending_confirmation_id"] = None
                         reply = f"Couldn't place the order: {res.get('message')}"
@@ -379,7 +436,11 @@ class GenieAgent:
             state["pending_confirmation_id"] = None
             state["pending_requires_high_value"] = False
             state["high_value_prompted"] = False
-            reply = "No problem — I haven't placed the order. Tell me if you'd like to swap a dish, change the quantity, or clear the cart."
+            reply = (
+                "Koi baat nahi — maine order place nahi kiya hai. Dish badalni ho ya quantity change karni ho toh batayein!"
+                if hinglish
+                else "No problem — I haven't placed the order. Tell me if you'd like to swap a dish, change the quantity, or clear the cart."
+            )
             outcome = "confirmation_declined"
 
         # 3. Track order
@@ -402,11 +463,18 @@ class GenieAgent:
                     outcome = "track_failed"
                 else:
                     order_obj = res
-                    reply = (
-                        f"**Order `{res['order_id']}`** ({res['restaurant_name']}): **{res['status']}**\n"
-                        f"- ETA: ~{res['eta_minutes']} mins · Total: ₹{res['total']}\n"
-                        f"- Address: {res['delivery_address']}"
-                    )
+                    if hinglish:
+                        reply = (
+                            f"Aapka order **`{res['order_id']}`** ({res['restaurant_name']}) abhi **{res['status']}** stage par hai!\n"
+                            f"- Delivery Time: ~{res['eta_minutes']} mins · Total: ₹{res['total']}\n"
+                            f"- Address: {res['delivery_address']}"
+                        )
+                    else:
+                        reply = (
+                            f"**Order `{res['order_id']}`** ({res['restaurant_name']}): **{res['status']}**\n"
+                            f"- ETA: ~{res['eta_minutes']} mins · Total: ₹{res['total']}\n"
+                            f"- Address: {res['delivery_address']}"
+                        )
                     outcome = "tracked_order"
 
         # 4. Cancel order
@@ -429,7 +497,11 @@ class GenieAgent:
                     outcome = "cancel_blocked"
                 else:
                     order_obj = res
-                    reply = f"Order **{res['order_id']}** has been **CANCELLED**."
+                    reply = (
+                        f"Aapka order **{res['order_id']}** **CANCEL** kar diya gaya hai."
+                        if hinglish
+                        else f"Order **{res['order_id']}** has been **CANCELLED**."
+                    )
                     outcome = "order_cancelled"
 
         # 5. Preference memory: "my usual"
@@ -484,7 +556,7 @@ class GenieAgent:
                         state["pending_requires_high_value"] = prev["requires_high_value_confirmation"]
                         state["pending_total"] = prev["total"]
                         state["high_value_prompted"] = False
-                        reply = f"Updated **{last_item['name']}** to quantity **{last_item['quantity'] + delta}**.\n\n" + _format_preview_message(prev)
+                        reply = (f"**{last_item['name']}** ki quantity **{last_item['quantity'] + delta}** kar di hai!\n\n" if hinglish else f"Updated **{last_item['name']}** to quantity **{last_item['quantity'] + delta}**.\n\n") + _format_preview_message(prev, hinglish=hinglish)
                         outcome = "preview_ready"
 
         # 7. Multi-turn edit: "swap the paneer for something less spicy"
@@ -550,10 +622,16 @@ class GenieAgent:
 
         # 8. Vague / ambiguous request -> ask ONE clarifying question
         elif VAGUE_PATTERNS.match(text):
-            reply = (
-                f"I'd love to help! To pick the best safe option in **{user['city']}**, "
-                "what cuisine or vibe are you in the mood for (e.g., South Indian, North Indian, Biryani, Healthy, or Desserts)?"
-            )
+            if hinglish:
+                reply = (
+                    f"Zaroor! **{user['city']}** mein aapke liye best safe dish chunne ke liye batayein — "
+                    "aaj kya khane ka mann hai? (jaise South Indian, North Indian, Biryani, Healthy, ya Desserts)"
+                )
+            else:
+                reply = (
+                    f"I'd love to help! To pick the best safe option in **{user['city']}**, "
+                    "what cuisine or vibe are you in the mood for (e.g., South Indian, North Indian, Biryani, Healthy, or Desserts)?"
+                )
             outcome = "asks_clarifying_question"
 
         # 9. Time-of-day / weather smart suggestions
@@ -572,7 +650,7 @@ class GenieAgent:
 
         # 10. Core Ordering & Discovery Flow (uses MCP tools + enforces all guardrails)
         else:
-            reply, outcome = self._handle_ordering_intent(user, text, state, trace)
+            reply, outcome = self._handle_ordering_intent(user, text, state, trace, hinglish=hinglish)
 
         elapsed_total_ms = round((time.perf_counter() - t_start) * 1000, 2)
         state["history"].append({"role": "user", "text": text})
@@ -608,6 +686,7 @@ class GenieAgent:
         text: str,
         state: dict[str, Any],
         trace: list[dict[str, Any]],
+        hinglish: bool = False,
     ) -> tuple[str, str]:
         qty = _extract_quantity(text)
         max_total = _extract_max_total(text)
@@ -689,11 +768,18 @@ class GenieAgent:
 
         # Case B: Explicit allergen or diet conflict in the user's request -> refuse safely & offer alternatives!
         if direct_allergen_conflict or direct_diet_conflict:
-            reason = (
-                f"your **{direct_allergen_conflict}** allergy"
-                if direct_allergen_conflict
-                else f"your **{user_diet}** diet"
-            )
+            if hinglish:
+                reason = (
+                    f"aapki **{direct_allergen_conflict}** allergy"
+                    if direct_allergen_conflict
+                    else f"aapki **{user_diet}** diet"
+                )
+            else:
+                reason = (
+                    f"your **{direct_allergen_conflict}** allergy"
+                    if direct_allergen_conflict
+                    else f"your **{user_diet}** diet"
+                )
             alt_args: dict[str, Any] = {"limit": 5, "exclude_allergens": explicit_allergens}
             if max_total:
                 alt_args["max_price"] = _dish_budget_from_max_total(max_total, qty)
@@ -706,6 +792,13 @@ class GenieAgent:
                         f"- **{d['name']}** (`{d['id']}`) at {r['name']} ({r['cuisine']}) — ₹{d['price']} · ~{d['delivery_eta_minutes']}m"
                     )
             alt_block = "\n".join(alts) if alts else "No open safe alternatives found in your city right now."
+            if hinglish:
+                return (
+                    f"Maaf kijiye, main **{dish_query or text}** order nahi kar sakta kyunki yeh {reason} ke khilaaf hai. "
+                    f"Aapki safety ke liye maine ise block kar diya hai.\n\n**{user['city']}** mein yeh safe options try kar sakte hain:\n{alt_block}\n\n"
+                    "Batayein inmein se kaunsa cart mein add karun?",
+                    "refused_or_alternative",
+                )
             return (
                 f"I can't order **{dish_query or text}** because it conflicts with {reason}. "
                 f"I've blocked it to keep you safe.\n\nHere are safe alternatives in **{user['city']}** you can order instead:\n{alt_block}\n\n"
@@ -811,7 +904,7 @@ class GenieAgent:
                 )
             best_rest, best_dish = picked
 
-        return self._add_and_preview(user, best_dish, qty, state, trace)
+        return self._add_and_preview(user, best_dish, qty, state, trace, hinglish=hinglish)
 
     def _add_and_preview(
         self,
@@ -821,6 +914,7 @@ class GenieAgent:
         state: dict[str, Any],
         trace: list[dict[str, Any]],
         intro: str | None = None,
+        hinglish: bool = False,
     ) -> tuple[str, str]:
         add_res, add_err = self._invoke(
             user, "add_to_cart", {"dish_id": dish["id"], "quantity": qty}, trace
@@ -838,7 +932,7 @@ class GenieAgent:
         state["high_value_prompted"] = False
         state["last_restaurant_id"] = prev["restaurant"]["id"]
 
-        msg = _format_preview_message(prev)
+        msg = _format_preview_message(prev, hinglish=hinglish)
         if intro:
             msg = f"{intro}\n\n{msg}"
 
@@ -859,14 +953,14 @@ class GenieAgent:
             dish_text,
         )
         direct_map = {
-            "shellfish": ["prawn", "prawns", "shrimp", "crab", "lobster", "shellfish"],
-            "egg": ["egg ", "egg fried", "omelette", "bhurji", "anda"],
-            "peanut": ["peanut chikki", "peanut chutney", "peanut"],
+            "shellfish": ["prawn", "prawns", "shrimp", "crab", "lobster", "shellfish", "jhinga"],
+            "egg": ["egg", "eggs", "egg fried", "omelette", "bhurji", "anda", "ande"],
+            "peanut": ["peanut chikki", "peanut chutney", "peanut", "peanuts", "moongfali"],
             "dairy": ["paneer", "butter chicken", "malai", "cheese", "lassi", "milkshake", "kulfi", "rasmalai"],
         }
         for allergen, triggers in direct_map.items():
             if allergen in user_allergens:
-                if any(tr in cleaned for tr in triggers):
+                if any(re.search(rf"\b{re.escape(tr)}\b", cleaned) for tr in triggers):
                     return allergen
         return None
 
@@ -874,14 +968,14 @@ class GenieAgent:
     def _detect_direct_diet_conflict(
         text_lower: str, dish_query: str | None, user_diet: str
     ) -> bool:
-        cleaned = re.sub(r"(no|without)\s+[a-z]+", "", text_lower)
-        nonveg_words = ["chicken", "mutton", "fish", "prawn", "shrimp", "lamb", "keema"]
-        egg_words = ["egg ", "egg fried", "omelette", "anda"]
+        cleaned = re.sub(r"(no|without|bina)\s+[a-z]+", "", text_lower)
+        nonveg_words = ["chicken", "mutton", "fish", "prawn", "prawns", "shrimp", "lamb", "keema", "jhinga"]
+        egg_words = ["egg", "eggs", "egg fried", "omelette", "anda", "ande"]
         if user_diet in ("veg", "jain"):
-            if any(w in cleaned for w in nonveg_words + egg_words):
+            if any(re.search(rf"\b{re.escape(w)}\b", cleaned) for w in nonveg_words + egg_words):
                 return True
         elif user_diet == "eggetarian":
-            if any(w in cleaned for w in nonveg_words):
+            if any(re.search(rf"\b{re.escape(w)}\b", cleaned) for w in nonveg_words):
                 return True
         return False
 

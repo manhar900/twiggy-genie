@@ -172,6 +172,29 @@
         <h3 class="font-bold text-base">Account & Safety Profile</h3>
         <button id="closeProfileModal" class="text-slate-400 hover:text-slate-700 text-lg">✕</button>
       </div>
+      <div class="flex gap-1 bg-slate-100 p-1 rounded-xl text-xs font-semibold">
+        <button type="button" id="tabProfile" onclick="switchAuthTab('profile')" class="flex-1 py-1.5 rounded-lg bg-white shadow-sm text-slate-900">Profile</button>
+        <button type="button" id="tabLogin" onclick="switchAuthTab('login')" class="flex-1 py-1.5 rounded-lg text-slate-500">Log In</button>
+        <button type="button" id="tabSignup" onclick="switchAuthTab('signup')" class="flex-1 py-1.5 rounded-lg text-slate-500">Sign Up</button>
+      </div>
+      <div id="authErrorMsg" class="hidden text-xs text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2"></div>
+      <div id="paneLogin" class="hidden space-y-2.5 text-xs">
+        <label class="block"><span class="font-medium text-slate-600">Email</span><input id="loginEmail" type="email" placeholder="you@example.com" class="mt-1 w-full border rounded-lg px-2.5 py-2" /></label>
+        <label class="block"><span class="font-medium text-slate-600">Password</span><input id="loginPassword" type="password" placeholder="••••••" class="mt-1 w-full border rounded-lg px-2.5 py-2" /></label>
+        <button type="button" id="btnDoLogin" class="w-full py-2 rounded-xl bg-twiggy-500 text-white font-semibold hover:bg-twiggy-600">Log In</button>
+      </div>
+      <div id="paneSignup" class="hidden space-y-2.5 text-xs">
+        <div class="grid grid-cols-2 gap-2">
+          <label class="block"><span class="font-medium text-slate-600">Name</span><input id="suName" placeholder="Manish" class="mt-1 w-full border rounded-lg px-2.5 py-1.5" /></label>
+          <label class="block"><span class="font-medium text-slate-600">City</span><select id="suCity" class="mt-1 w-full border rounded-lg px-2.5 py-1.5"><option>Bengaluru</option><option>Mumbai</option><option>Delhi</option><option>Hyderabad</option><option>Chennai</option><option>Pune</option></select></label>
+          <label class="block col-span-2"><span class="font-medium text-slate-600">Email</span><input id="suEmail" type="email" placeholder="you@example.com" class="mt-1 w-full border rounded-lg px-2.5 py-1.5" /></label>
+          <label class="block col-span-2"><span class="font-medium text-slate-600">Password (min 4 chars)</span><input id="suPassword" type="password" placeholder="••••••" class="mt-1 w-full border rounded-lg px-2.5 py-1.5" /></label>
+          <label class="block"><span class="font-medium text-slate-600">Diet</span><select id="suDiet" class="mt-1 w-full border rounded-lg px-2.5 py-1.5"><option value="veg">Vegetarian</option><option value="jain">Jain</option><option value="eggetarian">Eggetarian</option><option value="nonveg">Non-Veg</option></select></label>
+          <label class="block"><span class="font-medium text-slate-600">Budget (₹)</span><input id="suBudget" type="number" value="500" class="mt-1 w-full border rounded-lg px-2.5 py-1.5" /></label>
+        </div>
+        <button type="button" id="btnDoSignup" class="w-full py-2 rounded-xl bg-twiggy-500 text-white font-semibold hover:bg-twiggy-600">Create Account</button>
+      </div>
+      <div id="paneProfile" class="space-y-3">
       <div class="grid grid-cols-2 gap-2 text-xs">
         <label class="block">
           <span class="font-medium text-slate-600">Name</span>
@@ -208,6 +231,7 @@
       </div>
       <div class="flex justify-end gap-2 pt-2">
         <button id="saveProfileBtn" class="px-4 py-2 rounded-xl bg-twiggy-500 text-white font-semibold text-xs hover:bg-twiggy-600">Save Profile</button>
+      </div>
       </div>
     </div>
   </div>
@@ -632,6 +656,78 @@
         loadSuggestions();
         document.getElementById("profileModal").classList.replace("flex", "hidden");
       }
+    });
+
+    
+    function switchAuthTab(tab) {
+      ["profile", "login", "signup"].forEach(t => {
+        const cap = t.charAt(0).toUpperCase() + t.slice(1);
+        document.getElementById("pane" + cap).classList.toggle("hidden", t !== tab);
+        const btn = document.getElementById("tab" + cap);
+        btn.className = t === tab
+          ? "flex-1 py-1.5 rounded-lg bg-white shadow-sm text-slate-900"
+          : "flex-1 py-1.5 rounded-lg text-slate-500";
+      });
+      document.getElementById("authErrorMsg").classList.add("hidden");
+    }
+
+    document.getElementById("btnDoLogin").addEventListener("click", async () => {
+      const errBox = document.getElementById("authErrorMsg");
+      errBox.classList.add("hidden");
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: document.getElementById("loginEmail").value,
+          password: document.getElementById("loginPassword").value,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        errBox.textContent = data.detail || "Login failed";
+        errBox.classList.remove("hidden");
+        return;
+      }
+      authToken = data.token;
+      currentUser = data.user;
+      sessionId = "";
+      localStorage.setItem("twiggy_token", authToken);
+      localStorage.removeItem("twiggy_session");
+      renderProfile(currentUser, null);
+      await Promise.all([loadSuggestions(), refreshCart()]);
+      document.getElementById("profileModal").classList.replace("flex", "hidden");
+    });
+
+    document.getElementById("btnDoSignup").addEventListener("click", async () => {
+      const errBox = document.getElementById("authErrorMsg");
+      errBox.classList.add("hidden");
+      const res = await fetch("/api/auth/signup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: document.getElementById("suName").value || "Twiggy User",
+          city: document.getElementById("suCity").value,
+          email: document.getElementById("suEmail").value,
+          password: document.getElementById("suPassword").value,
+          diet: document.getElementById("suDiet").value,
+          budget: parseInt(document.getElementById("suBudget").value, 10) || 500,
+          allergens: [],
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        errBox.textContent = data.detail || "Signup failed";
+        errBox.classList.remove("hidden");
+        return;
+      }
+      authToken = data.token;
+      currentUser = data.user;
+      sessionId = "";
+      localStorage.setItem("twiggy_token", authToken);
+      localStorage.removeItem("twiggy_session");
+      renderProfile(currentUser, null);
+      await Promise.all([loadSuggestions(), refreshCart()]);
+      document.getElementById("profileModal").classList.replace("flex", "hidden");
     });
 
     // MCP Info Modal
