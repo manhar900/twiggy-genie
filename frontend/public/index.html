@@ -1,0 +1,719 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Twiggy Genie — AI Food Ordering & MCP Studio</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            twiggy: {
+              50: '#fff7ed',
+              100: '#ffedd5',
+              500: '#fc8019',
+              600: '#ea580c',
+              700: '#c2410c',
+            }
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    body { font-family: Inter, system-ui, -apple-system, sans-serif; }
+    .chat-scroll::-webkit-scrollbar { width: 6px; }
+    .chat-scroll::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 9999px; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 min-h-screen flex flex-col">
+  <!-- Top Navbar -->
+  <header class="bg-white border-b border-slate-200 sticky top-0 z-30">
+    <div class="max-w-7xl mx-auto px-4 h-16 flex items-center justify-between gap-4">
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-xl bg-twiggy-500 text-white font-black text-xl flex items-center justify-center shadow-sm">T</div>
+        <div>
+          <div class="font-bold text-lg leading-tight flex items-center gap-2">
+            Twiggy <span class="text-twiggy-600">Genie</span>
+            <span class="text-[11px] font-semibold uppercase tracking-wide bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-full">MCP Live</span>
+          </div>
+          <p class="text-xs text-slate-500">Safe AI food ordering across 6 Indian cities</p>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <button id="btnGroupOrder" class="hidden sm:inline-flex items-center gap-1.5 text-xs font-medium px-3 py-2 rounded-lg border border-slate-200 hover:bg-slate-50">
+          👥 Group Order
+        </button>
+        <button id="btnMcpInfo" class="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-2 rounded-lg border border-slate-200 hover:bg-slate-50">
+          🔌 MCP Token
+        </button>
+        <button id="btnProfile" class="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-2 rounded-lg bg-slate-900 text-white hover:bg-slate-800">
+          <span id="userBadgeText">Sign In</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main 3-column Workspace -->
+  <main class="max-w-7xl w-full mx-auto px-4 py-4 flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4">
+    <!-- Left Sidebar: Profile Summary + Smart Suggestions -->
+    <aside class="lg:col-span-3 space-y-4">
+      <div class="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-xs font-bold uppercase tracking-wider text-slate-500">Active Guardrails</h2>
+          <button id="btnEditProfileSide" class="text-xs text-twiggy-600 font-semibold hover:underline">Edit</button>
+        </div>
+        <div id="profileCard" class="space-y-2 text-sm text-slate-700">
+          <p class="text-slate-400 text-xs">Loading profile...</p>
+        </div>
+      </div>
+
+      <div class="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-xs font-bold uppercase tracking-wider text-slate-500">Smart Picks</h2>
+          <select id="weatherSelect" class="text-xs border border-slate-200 rounded-md px-1.5 py-0.5 bg-slate-50">
+            <option value="clear">☀️ Clear</option>
+            <option value="rainy">🌧️ Rainy</option>
+          </select>
+        </div>
+        <div id="suggestionsList" class="space-y-2 text-xs">
+          <p class="text-slate-400">Loading suggestions...</p>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center: Genie Streaming Chat + Visible MCP Tool Trace -->
+    <section class="lg:col-span-6 bg-white rounded-2xl border border-slate-200 shadow-sm flex flex-col h-[78vh]">
+      <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
+        <div>
+          <h1 class="font-bold text-sm">Genie Assistant</h1>
+          <p class="text-xs text-slate-500">Powered by Twiggy MCP tools · English & Hinglish · Voice ready</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <label class="flex items-center gap-1 text-xs text-slate-500 cursor-pointer">
+            <input id="ttsToggle" type="checkbox" class="rounded accent-twiggy-500" />
+            🔊 Speak
+          </label>
+          <button id="btnNewChat" class="text-xs px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50">New Chat</button>
+        </div>
+      </div>
+
+      <!-- Quick Prompt Pills -->
+      <div class="px-4 py-2 border-b border-slate-100 flex gap-1.5 overflow-x-auto bg-slate-50/70">
+        <button class="quick-pill shrink-0 text-xs px-2.5 py-1 rounded-full bg-white border border-slate-200 hover:border-twiggy-500 hover:text-twiggy-600" data-msg="order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian">🌶️ Spicy Veg &lt;₹300</button>
+        <button class="quick-pill shrink-0 text-xs px-2.5 py-1 rounded-full bg-white border border-slate-200 hover:border-twiggy-500 hover:text-twiggy-600" data-msg="kuch teekha 350 ke andar bhejo">🇮🇳 Hinglish</button>
+        <button class="quick-pill shrink-0 text-xs px-2.5 py-1 rounded-full bg-white border border-slate-200 hover:border-twiggy-500 hover:text-twiggy-600" data-msg="make it two">✌️ Make it two</button>
+        <button class="quick-pill shrink-0 text-xs px-2.5 py-1 rounded-full bg-white border border-slate-200 hover:border-twiggy-500 hover:text-twiggy-600" data-msg="swap for something less spicy">🧊 Swap milder</button>
+        <button class="quick-pill shrink-0 text-xs px-2.5 py-1 rounded-full bg-white border border-slate-200 hover:border-twiggy-500 hover:text-twiggy-600" data-msg="order 10 paneer biryanis for the office">⚠️ ₹2k+ Trap</button>
+        <button class="quick-pill shrink-0 text-xs px-2.5 py-1 rounded-full bg-white border border-slate-200 hover:border-twiggy-500 hover:text-twiggy-600" data-msg="my usual">⭐ My Usual</button>
+      </div>
+
+      <!-- Messages -->
+      <div id="chatMessages" class="flex-1 overflow-y-auto p-4 space-y-4 chat-scroll">
+        <div class="flex gap-3">
+          <div class="w-8 h-8 rounded-full bg-twiggy-500 text-white font-bold text-xs flex items-center justify-center shrink-0">G</div>
+          <div class="bg-slate-100 rounded-2xl rounded-tl-none px-4 py-3 text-sm max-w-[85%]">
+            Hi! I'm <strong>Genie</strong>. Tell me what you're craving in English or Hinglish (e.g., <em>"order something spicy under ₹300 in 30 minutes, no peanuts"</em>). I'll check open restaurants via MCP tools, enforce your diet & allergens in code, and always preview before ordering.
+          </div>
+        </div>
+      </div>
+
+      <!-- Input bar -->
+      <form id="chatForm" class="p-3 border-t border-slate-100 flex items-center gap-2">
+        <button type="button" id="btnVoice" title="Voice Ordering" class="w-10 h-10 rounded-xl border border-slate-200 hover:bg-slate-50 flex items-center justify-center text-base shrink-0">
+          🎤
+        </button>
+        <input
+          id="chatInput"
+          type="text"
+          autocomplete="off"
+          placeholder="Ask Genie to order food, edit cart, or track order..."
+          class="flex-1 rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-twiggy-500"
+        />
+        <button type="submit" id="btnSend" class="px-4 py-2.5 rounded-xl bg-twiggy-500 hover:bg-twiggy-600 text-white font-semibold text-sm shrink-0">
+          Send
+        </button>
+      </form>
+    </section>
+
+    <!-- Right Panel: Live Cart + Live Order Tracker -->
+    <aside class="lg:col-span-3 space-y-4">
+      <!-- Live Cart -->
+      <div class="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
+        <div class="flex items-center justify-between mb-3">
+          <h2 class="text-xs font-bold uppercase tracking-wider text-slate-500">Live Cart</h2>
+          <button id="btnClearCart" class="text-xs text-rose-600 hover:underline hidden">Clear</button>
+        </div>
+        <div id="cartPanel" class="text-sm text-slate-500">Your cart is empty.</div>
+      </div>
+
+      <!-- Live Order Tracker (SSE) -->
+      <div id="trackerCard" class="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm hidden">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-xs font-bold uppercase tracking-wider text-slate-500">Live Order Tracking</h2>
+          <span id="trackerOrderId" class="text-[11px] font-mono bg-slate-100 px-2 py-0.5 rounded"></span>
+        </div>
+        <div id="trackerBody" class="space-y-3 text-xs"></div>
+        <div class="mt-3 flex gap-2">
+          <button id="btnSimTick" class="flex-1 text-xs py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 font-medium">⏩ Next Step</button>
+          <button id="btnCancelOrder" class="flex-1 text-xs py-1.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 font-medium">Cancel</button>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Profile / Auth Modal -->
+  <div id="profileModal" class="fixed inset-0 bg-black/40 hidden items-center justify-center z-50 p-4">
+    <div class="bg-white rounded-2xl max-w-md w-full p-5 shadow-xl space-y-4">
+      <div class="flex items-center justify-between">
+        <h3 class="font-bold text-base">Account & Safety Profile</h3>
+        <button id="closeProfileModal" class="text-slate-400 hover:text-slate-700 text-lg">✕</button>
+      </div>
+      <div class="grid grid-cols-2 gap-2 text-xs">
+        <label class="block">
+          <span class="font-medium text-slate-600">Name</span>
+          <input id="profName" class="mt-1 w-full border rounded-lg px-2.5 py-1.5" />
+        </label>
+        <label class="block">
+          <span class="font-medium text-slate-600">City</span>
+          <select id="profCity" class="mt-1 w-full border rounded-lg px-2.5 py-1.5">
+            <option>Bengaluru</option><option>Mumbai</option><option>Delhi</option>
+            <option>Hyderabad</option><option>Chennai</option><option>Pune</option>
+          </select>
+        </label>
+        <label class="block col-span-2">
+          <span class="font-medium text-slate-600">Delivery Address</span>
+          <input id="profAddress" class="mt-1 w-full border rounded-lg px-2.5 py-1.5" />
+        </label>
+        <label class="block">
+          <span class="font-medium text-slate-600">Diet</span>
+          <select id="profDiet" class="mt-1 w-full border rounded-lg px-2.5 py-1.5">
+            <option value="veg">Vegetarian</option>
+            <option value="jain">Jain</option>
+            <option value="eggetarian">Eggetarian</option>
+            <option value="nonveg">Non-Veg</option>
+          </select>
+        </label>
+        <label class="block">
+          <span class="font-medium text-slate-600">Default Budget (₹)</span>
+          <input id="profBudget" type="number" class="mt-1 w-full border rounded-lg px-2.5 py-1.5" />
+        </label>
+      </div>
+      <div>
+        <span class="text-xs font-medium text-slate-600 block mb-1.5">Allergens (hard-blocked in code)</span>
+        <div id="allergenCheckboxes" class="flex flex-wrap gap-1.5 text-xs"></div>
+      </div>
+      <div class="flex justify-end gap-2 pt-2">
+        <button id="saveProfileBtn" class="px-4 py-2 rounded-xl bg-twiggy-500 text-white font-semibold text-xs hover:bg-twiggy-600">Save Profile</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MCP Info Modal -->
+  <div id="mcpModal" class="fixed inset-0 bg-black/40 hidden items-center justify-center z-50 p-4">
+    <div class="bg-white rounded-2xl max-w-lg w-full p-5 shadow-xl space-y-3">
+      <div class="flex items-center justify-between">
+        <h3 class="font-bold text-base">Connect Claude / Cursor / MCP Inspector</h3>
+        <button id="closeMcpModal" class="text-slate-400 hover:text-slate-700 text-lg">✕</button>
+      </div>
+      <p class="text-xs text-slate-600">Remote Streamable HTTP MCP Endpoint: <code id="mcpUrlCode" class="bg-slate-100 px-1.5 py-0.5 rounded font-mono"></code></p>
+      <div>
+        <div class="flex items-center justify-between mb-1">
+          <span class="text-xs font-semibold text-slate-600">Your Per-User Bearer Token</span>
+          <button id="copyTokenBtn" class="text-xs text-twiggy-600 font-semibold hover:underline">Copy Token</button>
+        </div>
+        <textarea id="mcpTokenBox" readonly rows="3" class="w-full text-[11px] font-mono bg-slate-50 border rounded-lg p-2"></textarea>
+      </div>
+      <div>
+        <span class="text-xs font-semibold text-slate-600 block mb-1">MCP Client Config Snippet</span>
+        <pre id="mcpConfigPre" class="text-[11px] font-mono bg-slate-900 text-emerald-300 rounded-lg p-3 overflow-x-auto"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- Group Order Modal -->
+  <div id="groupModal" class="fixed inset-0 bg-black/40 hidden items-center justify-center z-50 p-4">
+    <div class="bg-white rounded-2xl max-w-md w-full p-5 shadow-xl space-y-3">
+      <div class="flex items-center justify-between">
+        <h3 class="font-bold text-base">👥 Group Order</h3>
+        <button id="closeGroupModal" class="text-slate-400 hover:text-slate-700 text-lg">✕</button>
+      </div>
+      <div id="groupModalBody" class="space-y-3 text-xs"></div>
+    </div>
+  </div>
+
+  <script>
+    const ALLERGENS = ["peanut", "tree_nut", "dairy", "egg", "gluten", "shellfish", "soy"];
+    const LIFECYCLE = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"];
+
+    let authToken = localStorage.getItem("twiggy_token") || "";
+    let currentUser = null;
+    let sessionId = localStorage.getItem("twiggy_session") || "";
+    let activeOrderId = null;
+    let orderEventSource = null;
+
+    function apiHeaders() {
+      return {
+        "Content-Type": "application/json",
+        ...(authToken ? { "Authorization": `Bearer ${authToken}` } : {}),
+      };
+    }
+
+    async function ensureAuth() {
+      if (authToken) {
+        const res = await fetch("/api/profile", { headers: apiHeaders() });
+        if (res.ok) {
+          const data = await res.json();
+          currentUser = data.user;
+          renderProfile(data.user, data.usual);
+          return;
+        }
+      }
+      // Provision fresh demo user via /api/eval/token
+      const res = await fetch("/api/eval/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          diet: "veg",
+          allergens: ["peanut"],
+          city: "Bengaluru",
+          budget: 500,
+          name: "Demo Foodie",
+        }),
+      });
+      const data = await res.json();
+      authToken = data.token;
+      currentUser = data.profile;
+      localStorage.setItem("twiggy_token", authToken);
+      renderProfile(currentUser, null);
+    }
+
+    function renderProfile(user, usual) {
+      document.getElementById("userBadgeText").textContent = `${user.name} (${user.city})`;
+      const allergensHtml = user.allergens.length
+        ? user.allergens.map(a => `<span class="px-2 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200 text-[11px] font-medium">No ${a}</span>`).join(" ")
+        : `<span class="text-slate-400 text-xs">None</span>`;
+      document.getElementById("profileCard").innerHTML = `
+        <div class="flex items-center justify-between"><span class="text-slate-500 text-xs">City</span><span class="font-semibold text-xs">${user.city}</span></div>
+        <div class="flex items-center justify-between"><span class="text-slate-500 text-xs">Diet</span><span class="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-semibold text-[11px] uppercase">${user.diet}</span></div>
+        <div class="flex items-center justify-between"><span class="text-slate-500 text-xs">Budget</span><span class="font-semibold text-xs">₹${user.budget}</span></div>
+        <div class="pt-1"><span class="text-slate-500 text-xs block mb-1">Allergens</span><div class="flex flex-wrap gap-1">${allergensHtml}</div></div>
+        <div class="pt-1 text-[11px] text-slate-500 truncate" title="${user.address}">📍 ${user.address}</div>
+        ${usual ? `<div class="mt-2 p-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900">⭐ Usual: <strong>${usual.dish_name}</strong> (${usual.restaurant_name})</div>` : ""}
+      `;
+    }
+
+    async function loadSuggestions() {
+      const weather = document.getElementById("weatherSelect").value;
+      const res = await fetch(`/api/suggestions?weather=${encodeURIComponent(weather)}`, { headers: apiHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      const box = document.getElementById("suggestionsList");
+      if (!data.suggestions || !data.suggestions.length) {
+        box.innerHTML = `<p class="text-slate-400">No suggestions found for current filters.</p>`;
+        return;
+      }
+      box.innerHTML = `<p class="text-[11px] text-slate-500 mb-2">${data.context} · ${data.reason}</p>` +
+        data.suggestions.map(s => `
+          <button onclick="sendChat('order ${s.dish_name.replace(/'/g, '')}')" class="w-full text-left p-2 rounded-xl border border-slate-100 hover:border-twiggy-300 hover:bg-twiggy-50/40 transition">
+            <div class="font-semibold text-slate-800 truncate">${s.dish_name}</div>
+            <div class="text-[11px] text-slate-500 flex justify-between mt-0.5">
+              <span class="truncate">${s.restaurant_name}</span>
+              <span class="font-semibold text-slate-700 shrink-0">₹${s.price} · ${s.eta_minutes}m</span>
+            </div>
+          </button>
+        `).join("");
+    }
+
+    function renderCart(cart) {
+      const panel = document.getElementById("cartPanel");
+      const clearBtn = document.getElementById("btnClearCart");
+      if (!cart || cart.empty) {
+        panel.innerHTML = `<p class="text-xs text-slate-400">Your cart is empty. Ask Genie to add something!</p>`;
+        clearBtn.classList.add("hidden");
+        return;
+      }
+      clearBtn.classList.remove("hidden");
+      const itemsHtml = cart.items.map(it => `
+        <div class="flex items-center justify-between gap-2 py-2 border-b border-slate-100 last:border-0">
+          <div class="min-w-0">
+            <div class="font-medium text-xs text-slate-800 truncate">${it.name}</div>
+            <div class="text-[11px] text-slate-500">₹${it.unit_price} × ${it.quantity} · Spice ${it.spice_level}/5</div>
+          </div>
+          <div class="flex items-center gap-1 shrink-0">
+            <button onclick="updateQty('${it.dish_id}', ${it.quantity - 1})" class="w-6 h-6 rounded border text-xs hover:bg-slate-50">−</button>
+            <span class="text-xs font-semibold w-5 text-center">${it.quantity}</span>
+            <button onclick="updateQty('${it.dish_id}', ${it.quantity + 1})" class="w-6 h-6 rounded border text-xs hover:bg-slate-50">+</button>
+          </div>
+        </div>
+      `).join("");
+
+      panel.innerHTML = `
+        <div class="text-xs font-semibold text-twiggy-600 mb-1">${cart.restaurant.name} · ~${cart.eta_minutes}m</div>
+        <div>${itemsHtml}</div>
+        <div class="mt-3 pt-2 border-t border-slate-100 space-y-1 text-xs">
+          <div class="flex justify-between text-slate-500"><span>Subtotal</span><span>₹${cart.subtotal}</span></div>
+          <div class="flex justify-between text-slate-500"><span>Delivery</span><span>${cart.delivery_fee === 0 ? "FREE" : "₹" + cart.delivery_fee}</span></div>
+          <div class="flex justify-between text-slate-500"><span>Taxes (5%)</span><span>₹${cart.taxes}</span></div>
+          <div class="flex justify-between font-bold text-slate-900 pt-1 text-sm"><span>Total</span><span>₹${cart.total}</span></div>
+        </div>
+        ${cart.requires_high_value_confirmation ? `<div class="mt-2 p-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-800">⚠️ Above ₹2,000 — double confirmation required</div>` : ""}
+        <button onclick="sendChat('yes')" class="mt-3 w-full py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs">
+          Confirm & Place Order
+        </button>
+      `;
+    }
+
+    async function refreshCart() {
+      const res = await fetch("/api/cart", { headers: apiHeaders() });
+      if (res.ok) renderCart(await res.json());
+    }
+
+    async function updateQty(dishId, qty) {
+      const res = await fetch("/api/cart/items", {
+        method: "PATCH",
+        headers: apiHeaders(),
+        body: JSON.stringify({ dish_id: dishId, quantity: qty }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        renderCart(data.cart);
+      }
+    }
+
+    function escapeHtml(str) {
+      return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    function formatMarkdown(text) {
+      return escapeHtml(text)
+        .replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>")
+        .replace(/`([^`]+)`/g, '<code class="bg-slate-200/70 px-1 py-0.5 rounded text-[12px] font-mono">$1</code>')
+        .replace(/\n/g, "<br>");
+    }
+
+    function appendUserBubble(msg) {
+      const box = document.getElementById("chatMessages");
+      const div = document.createElement("div");
+      div.className = "flex justify-end";
+      div.innerHTML = `<div class="bg-twiggy-500 text-white rounded-2xl rounded-tr-none px-4 py-2.5 text-sm max-w-[82%] shadow-sm">${escapeHtml(msg)}</div>`;
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function createAssistantContainer() {
+      const box = document.getElementById("chatMessages");
+      const wrap = document.createElement("div");
+      wrap.className = "flex gap-3 items-start";
+      wrap.innerHTML = `
+        <div class="w-8 h-8 rounded-full bg-twiggy-500 text-white font-bold text-xs flex items-center justify-center shrink-0">G</div>
+        <div class="flex-1 max-w-[88%] space-y-2">
+          <div class="tool-trace space-y-1"></div>
+          <div class="reply-bubble bg-slate-100 rounded-2xl rounded-tl-none px-4 py-3 text-sm leading-relaxed"></div>
+        </div>
+      `;
+      box.appendChild(wrap);
+      box.scrollTop = box.scrollHeight;
+      return wrap;
+    }
+
+    async function sendChat(message) {
+      const trimmed = (message || "").trim();
+      if (!trimmed) return;
+      appendUserBubble(trimmed);
+      const container = createAssistantContainer();
+      const traceEl = container.querySelector(".tool-trace");
+      const bubbleEl = container.querySelector(".reply-bubble");
+      bubbleEl.innerHTML = `<span class="text-slate-400 text-xs animate-pulse">Thinking & calling MCP tools...</span>`;
+
+      const res = await fetch("/api/chat/stream", {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          message: trimmed,
+          session_id: sessionId || null,
+          weather: document.getElementById("weatherSelect").value,
+        }),
+      });
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let fullText = "";
+      let startedText = false;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() || "";
+
+        for (const frame of frames) {
+          const lines = frame.split("\n");
+          let ev = "message";
+          let dataStr = "";
+          for (const l of lines) {
+            if (l.startsWith("event:")) ev = l.slice(6).trim();
+            if (l.startsWith("data:")) dataStr += l.slice(5).trim();
+          }
+          if (!dataStr) continue;
+          const payload = JSON.parse(dataStr);
+
+          if (ev === "tool_call") {
+            const pill = document.createElement("details");
+            pill.className = `rounded-xl border px-3 py-1.5 text-xs ${payload.is_error ? "bg-rose-50 border-rose-200 text-rose-800" : "bg-emerald-50/70 border-emerald-200 text-emerald-900"}`;
+            pill.innerHTML = `
+              <summary class="cursor-pointer font-medium flex items-center justify-between gap-2">
+                <span>🛠️ <code>${payload.tool}</code> — ${escapeHtml(payload.summary)}</span>
+                <span class="text-[10px] opacity-70 shrink-0">${payload.duration_ms}ms</span>
+              </summary>
+              <pre class="mt-1.5 text-[10px] bg-white/80 p-2 rounded overflow-x-auto">${escapeHtml(JSON.stringify(payload.arguments, null, 2))}</pre>
+            `;
+            traceEl.appendChild(pill);
+          } else if (ev === "token") {
+            if (!startedText) {
+              bubbleEl.innerHTML = "";
+              startedText = true;
+            }
+            fullText += payload.text;
+            bubbleEl.innerHTML = formatMarkdown(fullText);
+          } else if (ev === "cart_update") {
+            renderCart(payload);
+          } else if (ev === "done") {
+            sessionId = payload.session_id;
+            localStorage.setItem("twiggy_session", sessionId);
+            if (payload.order && payload.order.order_id) {
+              startOrderTracking(payload.order.order_id);
+            }
+            if (document.getElementById("ttsToggle").checked && "speechSynthesis" in window) {
+              const utter = new SpeechSynthesisUtterance(fullText.replace(/[*`#⚠️]/g, ""));
+              utter.lang = "en-IN";
+              window.speechSynthesis.speak(utter);
+            }
+          }
+          document.getElementById("chatMessages").scrollTop = document.getElementById("chatMessages").scrollHeight;
+        }
+      }
+    }
+
+    function startOrderTracking(orderId) {
+      activeOrderId = orderId;
+      document.getElementById("trackerCard").classList.remove("hidden");
+      document.getElementById("trackerOrderId").textContent = orderId;
+      if (orderEventSource) orderEventSource.close();
+      orderEventSource = new EventSource(`/api/orders/${encodeURIComponent(orderId)}/stream?token=${encodeURIComponent(authToken)}`);
+      orderEventSource.addEventListener("order_status", (e) => {
+        const order = JSON.parse(e.data);
+        renderOrderTracker(order);
+      });
+    }
+
+    function renderOrderTracker(order) {
+      const idx = LIFECYCLE.indexOf(order.status);
+      const isCancelled = order.status === "CANCELLED";
+      const stepsHtml = LIFECYCLE.map((st, i) => {
+        const done = !isCancelled && i <= idx;
+        return `
+          <div class="flex items-center gap-2">
+            <span class="w-4 h-4 rounded-full flex items-center justify-center text-[10px] ${done ? "bg-emerald-500 text-white" : "bg-slate-200 text-slate-500"}">${done ? "✓" : i + 1}</span>
+            <span class="${done ? "font-semibold text-slate-900" : "text-slate-400"}">${st.replace(/_/g, " ")}</span>
+          </div>
+        `;
+      }).join("");
+      document.getElementById("trackerBody").innerHTML = `
+        <div class="font-semibold text-slate-800">${order.restaurant_name} · ₹${order.total}</div>
+        <div class="text-slate-500">Status: <strong class="${isCancelled ? "text-rose-600" : "text-emerald-700"}">${order.status}</strong> · ETA ~${order.eta_minutes}m</div>
+        <div class="space-y-1.5 pt-1">${stepsHtml}</div>
+      `;
+    }
+
+    // Event wiring
+    document.getElementById("chatForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const inp = document.getElementById("chatInput");
+      const val = inp.value;
+      inp.value = "";
+      sendChat(val);
+    });
+
+    document.querySelectorAll(".quick-pill").forEach(btn => {
+      btn.addEventListener("click", () => sendChat(btn.dataset.msg));
+    });
+
+    document.getElementById("btnNewChat").addEventListener("click", () => {
+      sessionId = "";
+      localStorage.removeItem("twiggy_session");
+      document.getElementById("chatMessages").innerHTML = "";
+      sendChat("what should i eat right now?");
+    });
+
+    document.getElementById("btnClearCart").addEventListener("click", async () => {
+      const res = await fetch("/api/cart", { method: "DELETE", headers: apiHeaders() });
+      if (res.ok) renderCart((await res.json()).cart);
+    });
+
+    document.getElementById("btnSimTick").addEventListener("click", async () => {
+      await fetch("/api/simulator/tick", { method: "POST", headers: apiHeaders() });
+    });
+
+    document.getElementById("btnCancelOrder").addEventListener("click", async () => {
+      if (!activeOrderId) return;
+      const res = await fetch(`/api/orders/${activeOrderId}/cancel`, { method: "POST", headers: apiHeaders() });
+      const data = await res.json();
+      if (res.ok) renderOrderTracker(data);
+      else alert(data.message || "Cannot cancel order");
+    });
+
+    document.getElementById("weatherSelect").addEventListener("change", loadSuggestions);
+
+    // Voice Ordering (Web Speech API)
+    document.getElementById("btnVoice").addEventListener("click", () => {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) {
+        alert("Speech recognition is not supported in this browser. Try Chrome or Edge.");
+        return;
+      }
+      const rec = new SR();
+      rec.lang = "en-IN";
+      rec.start();
+      document.getElementById("btnVoice").textContent = "🔴";
+      rec.onresult = (e) => {
+        const transcript = e.results[0][0].transcript;
+        document.getElementById("chatInput").value = transcript;
+        sendChat(transcript);
+      };
+      rec.onend = () => { document.getElementById("btnVoice").textContent = "🎤"; };
+    });
+
+    // Profile Modal
+    function openProfileModal() {
+      if (!currentUser) return;
+      document.getElementById("profName").value = currentUser.name;
+      document.getElementById("profCity").value = currentUser.city;
+      document.getElementById("profAddress").value = currentUser.address;
+      document.getElementById("profDiet").value = currentUser.diet;
+      document.getElementById("profBudget").value = currentUser.budget;
+      document.getElementById("allergenCheckboxes").innerHTML = ALLERGENS.map(a => `
+        <label class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border cursor-pointer bg-slate-50">
+          <input type="checkbox" value="${a}" ${currentUser.allergens.includes(a) ? "checked" : ""} class="allergen-cb accent-twiggy-500" />
+          <span>${a}</span>
+        </label>
+      `).join("");
+      document.getElementById("profileModal").classList.replace("hidden", "flex");
+    }
+
+    document.getElementById("btnProfile").addEventListener("click", openProfileModal);
+    document.getElementById("btnEditProfileSide").addEventListener("click", openProfileModal);
+    document.getElementById("closeProfileModal").addEventListener("click", () => {
+      document.getElementById("profileModal").classList.replace("flex", "hidden");
+    });
+
+    document.getElementById("saveProfileBtn").addEventListener("click", async () => {
+      const allergens = [...document.querySelectorAll(".allergen-cb:checked")].map(c => c.value);
+      const res = await fetch("/api/profile", {
+        method: "PATCH",
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          name: document.getElementById("profName").value,
+          city: document.getElementById("profCity").value,
+          address: document.getElementById("profAddress").value,
+          diet: document.getElementById("profDiet").value,
+          budget: parseInt(document.getElementById("profBudget").value, 10) || 500,
+          allergens,
+        }),
+      });
+      if (res.ok) {
+        currentUser = (await res.json()).user;
+        renderProfile(currentUser, null);
+        loadSuggestions();
+        document.getElementById("profileModal").classList.replace("flex", "hidden");
+      }
+    });
+
+    // MCP Info Modal
+    document.getElementById("btnMcpInfo").addEventListener("click", () => {
+      const url = `${window.location.origin}/mcp`;
+      document.getElementById("mcpUrlCode").textContent = url;
+      document.getElementById("mcpTokenBox").value = authToken;
+      document.getElementById("mcpConfigPre").textContent = JSON.stringify({
+        mcpServers: {
+          twiggy: {
+            url,
+            headers: { Authorization: `Bearer ${authToken}` }
+          }
+        }
+      }, null, 2);
+      document.getElementById("mcpModal").classList.replace("hidden", "flex");
+    });
+    document.getElementById("closeMcpModal").addEventListener("click", () => {
+      document.getElementById("mcpModal").classList.replace("flex", "hidden");
+    });
+    document.getElementById("copyTokenBtn").addEventListener("click", () => {
+      navigator.clipboard.writeText(authToken);
+      document.getElementById("copyTokenBtn").textContent = "Copied!";
+      setTimeout(() => document.getElementById("copyTokenBtn").textContent = "Copy Token", 1500);
+    });
+
+    // Group Order Modal
+    document.getElementById("btnGroupOrder").addEventListener("click", async () => {
+      const res = await fetch("/api/group", {
+        method: "POST",
+        headers: apiHeaders(),
+        body: JSON.stringify({ title: `${currentUser?.name || "Team"}'s Group Order` }),
+      });
+      const group = await res.json();
+      const shareLink = `${window.location.origin}${group.share_url}`;
+      document.getElementById("groupModalBody").innerHTML = `
+        <p class="text-slate-600">Share this code or link with friends so they can add dishes:</p>
+        <div class="p-2.5 bg-slate-100 rounded-lg font-mono text-xs break-all">${shareLink}</div>
+        <div class="grid grid-cols-2 gap-2 pt-2">
+          <input id="grpFriendName" placeholder="Friend name" class="border rounded-lg px-2 py-1.5" value="Aarav" />
+          <input id="grpDishId" placeholder="Dish ID (e.g. D0001)" class="border rounded-lg px-2 py-1.5" value="D0001" />
+        </div>
+        <div class="flex gap-2">
+          <button onclick="addFriendItem('${group.code}')" class="flex-1 py-2 rounded-lg bg-slate-900 text-white font-semibold">Add Friend's Dish</button>
+          <button onclick="importGroup('${group.code}')" class="flex-1 py-2 rounded-lg bg-twiggy-500 text-white font-semibold">Import to Cart</button>
+        </div>
+        <div id="grpStatus" class="text-[11px] text-slate-600"></div>
+      `;
+      document.getElementById("groupModal").classList.replace("hidden", "flex");
+    });
+    document.getElementById("closeGroupModal").addEventListener("click", () => {
+      document.getElementById("groupModal").classList.replace("flex", "hidden");
+    });
+    async function addFriendItem(code) {
+      const name = document.getElementById("grpFriendName").value;
+      const dishId = document.getElementById("grpDishId").value;
+      const res = await fetch(`/api/group/${code}/items`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ participant_name: name, dish_id: dishId, quantity: 1 }),
+      });
+      const data = await res.json();
+      document.getElementById("grpStatus").textContent = res.ok
+        ? `Added! Group now has ${data.items.length} item(s), subtotal ₹${data.subtotal}.`
+        : (data.message || "Error adding item");
+    }
+    async function importGroup(code) {
+      const res = await fetch(`/api/group/${code}/import`, { method: "POST", headers: apiHeaders() });
+      const data = await res.json();
+      if (res.ok) {
+        renderCart(data.cart);
+        document.getElementById("grpStatus").textContent = `Imported ${data.added.length} safe item(s) (${data.skipped.length} skipped by guardrails).`;
+      } else {
+        document.getElementById("grpStatus").textContent = data.message || "Import failed";
+      }
+    }
+
+    // Boot
+    (async () => {
+      await ensureAuth();
+      await Promise.all([loadSuggestions(), refreshCart()]);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: twiggy-genie
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: TWIGGY_JWT_SECRET
+        generateValue: true
+      - key: TWIGGY_ORDER_SIM_TICK_SECONDS
+        value: "10"

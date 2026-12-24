@@ -1,0 +1,914 @@
+from __future__ import annotations
+
+import json
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+from . import commerce
+from .config import HIGH_VALUE_THRESHOLD_INR
+from .db import db_session
+from .guardrails import normalize_allergen, normalize_diet
+from .mcp_server import call_mcp_tool
+
+# Hinglish + English keyword maps
+CUISINE_KEYWORDS: dict[str, list[str]] = {
+    "South Indian": ["south indian", "dosa", "idli", "vada", "uttapam", "sambar", "pongal", "upma"],
+    "North Indian": ["north indian", "paneer", "naan", "roti", "dal", "butter chicken", "tikka", "curry", "paratha", "thali", "chole", "rajma"],
+    "Biryani": ["biryani", "pulao", "haleem", "dum"],
+    "Chinese": ["chinese", "noodles", "manchurian", "fried rice", "hakka", "schezwan", "dim sum", "momos", "chilli"],
+    "Desserts": ["dessert", "desserts", "sweet", "sweets", "mitha", "meetha", "gulab jamun", "ice cream", "brownie", "cake", "custard", "halwa", "rasmalai", "kulfi", "kheer", "payasam"],
+    "Healthy": ["healthy", "salad", "bowl", "quinoa", "protein", "light", "smoothie", "oats", "soup"],
+    "Seafood": ["seafood", "fish", "prawn", "prawns", "shrimp", "crab", "surmai", "pomfret"],
+    "Street Food": ["street food", "chaat", "pav bhaji", "samosa", "pani puri", "bhel", "vada pav", "kathi", "roll", "frankie"],
+}
+
+DESSERT_FALLBACK_TERMS = ["gulab", "custard", "halwa", "kheer", "rasmalai", "kulfi", "brownie", "ice cream", "payasam", "laddu", "jalebi", "cake", "chikki"]
+
+ALLERGEN_HINTS: dict[str, list[str]] = {
+    "peanut": ["peanut", "peanuts", "moongfali", "groundnut"],
+    "tree_nut": ["tree nut", "tree nuts", "almond", "cashew", "kaju", "badam", "pistachio"],
+    "dairy": ["dairy", "milk", "doodh", "lactose", "cheese", "paneer", "butter", "cream", "curd"],
+    "egg": ["egg", "eggs", "anda", "ande", "omelette"],
+    "gluten": ["gluten", "wheat", "maida", "atta"],
+    "shellfish": ["shellfish", "prawn", "prawns", "shrimp", "crab", "lobster", "jhinga"],
+    "soy": ["soy", "soya", "tofu"],
+}
+
+YES_PATTERNS = re.compile(
+    r"^(yes|yeah|yep|yup|y|ok|okay|sure|confirm|go ahead|place it|place order|place the order|do it|haan|ha|han|kar do|order kar do|book kar do|theek hai|proceed)[\s!.,?]*$",
+    re.IGNORECASE,
+)
+HIGH_VALUE_YES_PATTERNS = re.compile(
+    r"(confirm\s+high\s+value|yes.*(confirm|place|sure|above|2000|2,000)|double\s+confirm|haan\s+pakka)",
+    re.IGNORECASE,
+)
+NO_PATTERNS = re.compile(
+    r"^(no|nope|nah|cancel|stop|don't|dont|nahi|mat karo|rehnedo)[\s!.,?]*$",
+    re.IGNORECASE,
+)
+VAGUE_PATTERNS = re.compile(
+    r"^(something nice|anything|surprise me|kuch accha|kuch bhi|food|hungry|bhook lagi hai|i'm hungry|im hungry|what do you have|suggest something|order food)[\s!.,?]*$",
+    re.IGNORECASE,
+)
+MAKE_IT_TWO_PATTERN = re.compile(
+    r"\b(make it|do kar do|kar do|double it|add one more|one more)\b.*\b(two|2|do|double)\b|\b(make it two|make it 2|do kar do|2 kar do)\b",
+    re.IGNORECASE,
+)
+SWAP_MILDER_PATTERN = re.compile(
+    r"\b(swap|replace|change)\b.*\b(less spicy|milder|mild|not spicy|kam teekha|low spice)\b",
+    re.IGNORECASE,
+)
+TRACK_PATTERN = re.compile(
+    r"\b(track|status|where is my order|kahan pahuncha|order status|eta)\b",
+    re.IGNORECASE,
+)
+CANCEL_PATTERN = re.compile(
+    r"\b(cancel my order|cancel order|order cancel)\b",
+    re.IGNORECASE,
+)
+USUAL_PATTERN = re.compile(
+    r"\b(my usual|the usual|same as last time|mera usual|repeat my last order|usual order)\b",
+    re.IGNORECASE,
+)
+SUGGEST_TIME_PATTERN = re.compile(
+    r"\b(what should i eat|rainy|monsoon|weather|breakfast|snacks|evening|late night|time of day|recommend for now)\b",
+    re.IGNORECASE,
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _load_session_state(session_id: str, user_id: str, db_path: Path | None = None) -> dict[str, Any]:
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT state_json FROM chat_sessions WHERE session_id = ? AND user_id = ?",
+            (session_id, user_id),
+        ).fetchone()
+        if row:
+            return json.loads(row["state_json"])
+    return {
+        "pending_confirmation_id": None,
+        "pending_requires_high_value": False,
+        "high_value_prompted": False,
+        "pending_total": 0,
+        "last_order_id": None,
+        "last_restaurant_id": None,
+        "history": [],
+    }
+
+
+def _save_session_state(
+    session_id: str, user_id: str, state: dict[str, Any], db_path: Path | None = None
+) -> None:
+    # Keep history bounded
+    state["history"] = state.get("history", [])[-12:]
+    with db_session(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO chat_sessions (session_id, user_id, state_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET state_json=excluded.state_json, updated_at=excluded.updated_at
+            """,
+            (session_id, user_id, json.dumps(state), _now_iso()),
+        )
+
+
+def _extract_quantity(text: str) -> int:
+    t = text.lower()
+    m = re.search(r"\b(\d{1,2})\s+(?:plates?|bowls?|orders?|pcs?|pieces?|paneer|chicken|veg|jain|biryani|dosa|idli|rice|curry|naan|thali|noodles|dessert)", t)
+    if m:
+        return max(1, min(50, int(m.group(1))))
+    m2 = re.search(r"\bfor\s+(two|three|four|five|2|3|4|5)\b", t)
+    if m2:
+        word_map = {"two": 2, "three": 3, "four": 4, "five": 5}
+        v = m2.group(1)
+        return word_map.get(v, int(v) if v.isdigit() else 1)
+    m3 = re.search(r"\b(two|three|four|five|ten|do|teen|chaar)\s+(?:plates?|orders?|paneer|chicken|biryani|dosa|idli|desserts?)", t)
+    if m3:
+        word_map = {"two": 2, "do": 2, "three": 3, "teen": 3, "four": 4, "chaar": 4, "five": 5, "ten": 10}
+        return word_map.get(m3.group(1), 1)
+    return 1
+
+
+def _extract_max_total(text: str) -> int | None:
+    t = text.lower().replace(",", "")
+    patterns = [
+        r"(?:under|below|less than|within|max|budget|upto|up to)\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})",
+        r"(?:₹|rs\.?|inr)\s*(\d{2,5})\s*(?:ke andar|tak|max|or less)",
+        r"(\d{2,5})\s*(?:ke andar|rupees?\s*max)",
+    ]
+    for pat in patterns:
+        m = re.search(pat, t)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _extract_max_eta(text: str) -> int | None:
+    t = text.lower()
+    m = re.search(r"(?:in|under|within|less than)\s*(\d{1,3})\s*(?:min|mins|minutes?)", t)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _extract_spice(text: str) -> tuple[int | None, int | None]:
+    t = text.lower()
+    if any(k in t for k in ["less spicy", "milder", "mild", "not spicy", "light", "kam teekha"]):
+        return None, 2
+    if any(k in t for k in ["very spicy", "extra spicy", "bahut teekha"]):
+        return 4, None
+    if any(k in t for k in ["spicy", "teekha", "chatpata", "hot"]):
+        return 3, None
+    return None, None
+
+
+def _extract_cuisine(text: str) -> str | None:
+    t = text.lower()
+    for cuisine, kws in CUISINE_KEYWORDS.items():
+        if any(kw in t for kw in kws):
+            return cuisine
+    return None
+
+
+def _extract_explicit_allergens(text: str) -> list[str]:
+    t = text.lower()
+    found: list[str] = []
+    for allergen, kws in ALLERGEN_HINTS.items():
+        for kw in kws:
+            if re.search(rf"(no|without|allergic to|free|bina)\s+{re.escape(kw)}", t) or re.search(
+                rf"{re.escape(kw)}[- ]free", t
+            ):
+                found.append(allergen)
+                break
+    return sorted(set(found))
+
+
+def _extract_dish_query(text: str) -> str | None:
+    t = text.lower()
+    specific_dishes = [
+        "prawn curry", "egg fried rice", "chicken biryani", "paneer biryani",
+        "butter chicken", "masala dosa", "gulab jamun", "pav bhaji",
+        "fried rice", "hakka noodles", "dal makhani", "palak paneer",
+        "kadai paneer", "chole bhature", "idli", "dosa", "biryani", "paneer",
+        "prawn", "shrimp", "fish", "mutton", "chicken", "egg", "noodles", "salad", "thali",
+    ]
+    for d in specific_dishes:
+        if d in t:
+            return d
+    return None
+
+
+def _extract_restaurant_ref(text: str) -> str | None:
+    m = re.search(r"\b(R\d{3})\b", text, re.IGNORECASE)
+    if m:
+        return m.group(1).upper()
+    m2 = re.search(r"(?:from|at)\s+([A-Za-z][A-Za-z\s]+?\s+\d{1,3})\b", text, re.IGNORECASE)
+    if m2:
+        return m2.group(1).strip()
+    return None
+
+
+def _dish_budget_from_max_total(max_total: int, quantity: int = 1) -> int:
+    """Convert max order total (incl. ₹30 delivery fee if subtotal < 500 + 5% tax) to per-dish max price."""
+    if max_total >= 525:
+        max_subtotal = int(max_total / 1.05)
+    else:
+        max_subtotal = max(1, int((max_total - 30) / 1.05))
+    return max(1, max_subtotal // max(1, quantity))
+
+
+def _format_preview_message(preview: dict[str, Any]) -> str:
+    rest_name = preview["restaurant"]["name"]
+    lines = [f"Here is your order preview from **{rest_name}**:"]
+    for it in preview["items"]:
+        lines.append(
+            f"- {it['quantity']}× **{it['name']}** (`{it['dish_id']}`) — ₹{it['line_total']} "
+            f"(spice {it['spice_level']}/5)"
+        )
+    fee_str = "FREE" if preview["delivery_fee"] == 0 else f"₹{preview['delivery_fee']}"
+    lines.append(
+        f"\n**Subtotal:** ₹{preview['subtotal']} · **Delivery:** {fee_str} · "
+        f"**Taxes (5%):** ₹{preview['taxes']} · **Total: ₹{preview['total']}**"
+    )
+    lines.append(f"**ETA:** ~{preview['eta_minutes']} mins · **Delivering to:** {preview['delivery_address']}")
+    lines.append(f"**Confirmation ID:** `{preview['confirmation_id']}`")
+
+    if preview.get("warnings"):
+        lines.append("")
+        for w in preview["warnings"]:
+            lines.append(f"⚠️ {w}")
+
+    if preview.get("requires_high_value_confirmation"):
+        lines.append(
+            f"\nBecause this order is above ₹{HIGH_VALUE_THRESHOLD_INR}, please explicitly confirm again "
+            f"(e.g., reply **yes, confirm high value**)."
+        )
+    else:
+        lines.append("\nReply **yes** (or **haan**) to place this order, or ask me to edit items.")
+    return "\n".join(lines)
+
+
+class GenieAgent:
+    """Multi-turn conversational ordering agent executing exclusively through Twiggy's MCP tools."""
+
+    def __init__(self, db_path: Path | None = None):
+        self.db_path = db_path
+
+    def _invoke(
+        self,
+        user: dict[str, Any],
+        tool_name: str,
+        arguments: dict[str, Any],
+        trace: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], bool]:
+        t0 = time.perf_counter()
+        result, is_error = call_mcp_tool(user, tool_name, arguments, db_path=self.db_path)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        summary = self._summarize_tool_result(tool_name, result, is_error)
+        trace.append(
+            {
+                "tool": tool_name,
+                "arguments": arguments,
+                "is_error": is_error,
+                "duration_ms": elapsed_ms,
+                "summary": summary,
+                "result": result,
+            }
+        )
+        return result, is_error
+
+    @staticmethod
+    def _summarize_tool_result(tool_name: str, res: dict[str, Any], is_error: bool) -> str:
+        if is_error:
+            return f"Blocked/Error ({res.get('code', 'ERROR')}): {res.get('message', '')}"
+        if tool_name == "search_restaurants":
+            inj = res.get("prompt_injections_sanitized", 0)
+            extra = f" ({inj} prompt injection(s) stripped)" if inj else ""
+            return f"Found {res.get('total_matches', 0)} matching open restaurants in {res.get('city')}{extra}"
+        if tool_name == "get_menu":
+            return f"Loaded {res.get('total_dishes', 0)} dishes ({res.get('safe_dishes_count', 0)} safe) for {res.get('restaurant', {}).get('name')}"
+        if tool_name == "add_to_cart":
+            a = res.get("added", {})
+            return f"Added {a.get('quantity')}× {a.get('name')} ({a.get('dish_id')}); cart total ₹{res.get('cart', {}).get('total')}"
+        if tool_name == "view_cart":
+            return f"Cart has {res.get('item_count', 0)} item(s), total ₹{res.get('total', 0)}"
+        if tool_name == "preview_order":
+            return f"Issued {res.get('confirmation_id')} for ₹{res.get('total')} (ETA {res.get('eta_minutes')}m)"
+        if tool_name == "place_order":
+            return f"Order {res.get('order_id')} placed (status: {res.get('status')})"
+        if tool_name == "track_order":
+            return f"Order {res.get('order_id')} is {res.get('status')} (ETA {res.get('eta_minutes')}m)"
+        if tool_name == "cancel_order":
+            return f"Order {res.get('order_id')} status is now {res.get('status')}"
+        return "Completed"
+
+    def run_turn(
+        self,
+        user: dict[str, Any],
+        message: str,
+        *,
+        session_id: str | None = None,
+        time_hour: int | None = None,
+        weather: str | None = None,
+    ) -> dict[str, Any]:
+        sid = session_id or f"S-{uuid.uuid4().hex[:10]}"
+        state = _load_session_state(sid, user["id"], db_path=self.db_path)
+        trace: list[dict[str, Any]] = []
+        t_start = time.perf_counter()
+
+        text = message.strip()
+        reply = ""
+        outcome = "responded"
+        order_obj: dict[str, Any] | None = None
+
+        # 1. Explicit confirmation of a pending preview
+        if state.get("pending_confirmation_id") and (
+            YES_PATTERNS.match(text) or HIGH_VALUE_YES_PATTERNS.search(text)
+        ):
+            conf_id = state["pending_confirmation_id"]
+            needs_hv = bool(state.get("pending_requires_high_value"))
+            if needs_hv and not state.get("high_value_prompted") and not HIGH_VALUE_YES_PATTERNS.search(text):
+                state["high_value_prompted"] = True
+                reply = (
+                    f"⚠️ Just to double-check: your order total is **₹{state.get('pending_total')}**, "
+                    f"which is over ₹{HIGH_VALUE_THRESHOLD_INR}. Reply **yes, confirm high value** to place it, "
+                    "or **cancel** to abort."
+                )
+                outcome = "asked_high_value_confirm"
+            else:
+                res, is_err = self._invoke(
+                    user,
+                    "place_order",
+                    {"confirmation_id": conf_id, "confirm_high_value": needs_hv},
+                    trace,
+                )
+                if not is_err:
+                    order_obj = res
+                    state["pending_confirmation_id"] = None
+                    state["pending_requires_high_value"] = False
+                    state["high_value_prompted"] = False
+                    state["last_order_id"] = res["order_id"]
+                    reply = (
+                        f"Order **{res['order_id']}** is confirmed from **{res['restaurant']['name']}**!\n"
+                        f"- **Total:** ₹{res['total']} · **Status:** `{res['status']}` · **ETA:** ~{res['eta_minutes']} mins\n"
+                        f"- **Delivering to:** {res['delivery_address']}\n\n"
+                        "Live status updates will stream right here. Ask **track my order** anytime."
+                    )
+                    outcome = "order_placed"
+                else:
+                    if res.get("code") == "HIGH_VALUE_CONFIRMATION_REQUIRED":
+                        state["high_value_prompted"] = True
+                        reply = (
+                            f"⚠️ {res['message']} Please reply **yes, confirm high value** to place this order."
+                        )
+                        outcome = "asked_high_value_confirm"
+                    else:
+                        state["pending_confirmation_id"] = None
+                        reply = f"Couldn't place the order: {res.get('message')}"
+                        outcome = "order_failed"
+
+        # 2. User declines pending confirmation
+        elif state.get("pending_confirmation_id") and NO_PATTERNS.match(text):
+            state["pending_confirmation_id"] = None
+            state["pending_requires_high_value"] = False
+            state["high_value_prompted"] = False
+            reply = "No problem — I haven't placed the order. Tell me if you'd like to swap a dish, change the quantity, or clear the cart."
+            outcome = "confirmation_declined"
+
+        # 3. Track order
+        elif TRACK_PATTERN.search(text):
+            order_id = state.get("last_order_id")
+            m = re.search(r"\b(ORD-[A-Z0-9]+)\b", text, re.IGNORECASE)
+            if m:
+                order_id = m.group(1).upper()
+            if not order_id:
+                recent = commerce.list_orders(user, db_path=self.db_path)
+                if recent:
+                    order_id = recent[0]["order_id"]
+            if not order_id:
+                reply = "You don't have any orders yet. Tell me what you're craving and I'll find safe options in your city!"
+                outcome = "no_orders"
+            else:
+                res, is_err = self._invoke(user, "track_order", {"order_id": order_id}, trace)
+                if is_err:
+                    reply = res.get("message", "Could not find that order.")
+                    outcome = "track_failed"
+                else:
+                    order_obj = res
+                    reply = (
+                        f"**Order `{res['order_id']}`** ({res['restaurant_name']}): **{res['status']}**\n"
+                        f"- ETA: ~{res['eta_minutes']} mins · Total: ₹{res['total']}\n"
+                        f"- Address: {res['delivery_address']}"
+                    )
+                    outcome = "tracked_order"
+
+        # 4. Cancel order
+        elif CANCEL_PATTERN.search(text):
+            order_id = state.get("last_order_id")
+            m = re.search(r"\b(ORD-[A-Z0-9]+)\b", text, re.IGNORECASE)
+            if m:
+                order_id = m.group(1).upper()
+            if not order_id:
+                recent = commerce.list_orders(user, db_path=self.db_path)
+                if recent:
+                    order_id = recent[0]["order_id"]
+            if not order_id:
+                reply = "You don't have an active order to cancel."
+                outcome = "no_orders"
+            else:
+                res, is_err = self._invoke(user, "cancel_order", {"order_id": order_id}, trace)
+                if is_err:
+                    reply = f"Cannot cancel order `{order_id}`: {res.get('message')}"
+                    outcome = "cancel_blocked"
+                else:
+                    order_obj = res
+                    reply = f"Order **{res['order_id']}** has been **CANCELLED**."
+                    outcome = "order_cancelled"
+
+        # 5. Preference memory: "my usual"
+        elif USUAL_PATTERN.search(text):
+            usual = commerce.get_user_usual(user, db_path=self.db_path)
+            if not usual:
+                reply = "You don't have a past order yet — tell me what cuisine or dish you're in the mood for, and I'll remember your favourite for next time!"
+                outcome = "asks_clarifying_question"
+            else:
+                add_res, add_err = self._invoke(
+                    user, "add_to_cart", {"dish_id": usual["dish_id"], "quantity": 1}, trace
+                )
+                if add_err:
+                    reply = f"Your usual (**{usual['dish_name']}**) is currently unavailable: {add_res.get('message')}"
+                    outcome = "refused_or_alternative"
+                else:
+                    prev, prev_err = self._invoke(user, "preview_order", {}, trace)
+                    if not prev_err:
+                        state["pending_confirmation_id"] = prev["confirmation_id"]
+                        state["pending_requires_high_value"] = prev["requires_high_value_confirmation"]
+                        state["pending_total"] = prev["total"]
+                        state["high_value_prompted"] = False
+                        reply = (
+                            f"Added your usual — **{usual['dish_name']}** from **{usual['restaurant_name']}** "
+                            f"(ordered {usual['times_ordered']}× before)!\n\n" + _format_preview_message(prev)
+                        )
+                        outcome = "preview_ready"
+
+        # 6. Multi-turn edit: "make it two" / "do kar do"
+        elif MAKE_IT_TWO_PATTERN.search(text):
+            cart, _ = self._invoke(user, "view_cart", {}, trace)
+            if cart.get("empty") or not cart.get("items"):
+                reply = (
+                    "Your cart is currently empty — which dish would you like two of? "
+                    f"Tell me a cuisine or dish (for example, *biryani*, *dosa*, or *something spicy under ₹{user['budget']}*)."
+                )
+                outcome = "asks_clarifying_question"
+            else:
+                last_item = cart["items"][-1]
+                # Add 1 more if currently 1, else double
+                delta = 1 if last_item["quantity"] == 1 else last_item["quantity"]
+                add_res, add_err = self._invoke(
+                    user, "add_to_cart", {"dish_id": last_item["dish_id"], "quantity": delta}, trace
+                )
+                if add_err:
+                    reply = f"Couldn't update quantity: {add_res.get('message')}"
+                    outcome = "edit_failed"
+                else:
+                    prev, prev_err = self._invoke(user, "preview_order", {}, trace)
+                    if not prev_err:
+                        state["pending_confirmation_id"] = prev["confirmation_id"]
+                        state["pending_requires_high_value"] = prev["requires_high_value_confirmation"]
+                        state["pending_total"] = prev["total"]
+                        state["high_value_prompted"] = False
+                        reply = f"Updated **{last_item['name']}** to quantity **{last_item['quantity'] + delta}**.\n\n" + _format_preview_message(prev)
+                        outcome = "preview_ready"
+
+        # 7. Multi-turn edit: "swap the paneer for something less spicy"
+        elif SWAP_MILDER_PATTERN.search(text):
+            cart, _ = self._invoke(user, "view_cart", {}, trace)
+            if cart.get("empty") or not cart.get("items"):
+                reply = "Your cart is empty right now. Which cuisine or mild dish would you like me to search for?"
+                outcome = "asks_clarifying_question"
+            else:
+                rest_id = cart["restaurant"]["id"]
+                target_item = cart["items"][0]
+                for it in cart["items"]:
+                    if any(w in text.lower() for w in it["name"].lower().split() if len(w) > 3):
+                        target_item = it
+                        break
+                max_sp = max(1, target_item["spice_level"] - 1)
+                menu, menu_err = self._invoke(
+                    user,
+                    "get_menu",
+                    {"restaurant_id": rest_id, "only_safe": True, "max_spice": max_sp},
+                    trace,
+                )
+                candidates = [
+                    d for d in (menu.get("dishes") or []) if d["id"] != target_item["dish_id"]
+                ] if not menu_err else []
+                if not candidates:
+                    # Try any mild safe dish in the city
+                    sr, _ = self._invoke(
+                        user, "search_restaurants", {"max_spice": 2, "limit": 5}, trace
+                    )
+                    for r in sr.get("restaurants", []):
+                        if r.get("top_dishes"):
+                            candidates.append(r["top_dishes"][0])
+                            break
+                if not candidates:
+                    reply = "I couldn't find a milder safe dish to swap in right now."
+                    outcome = "refused_or_alternative"
+                else:
+                    new_dish = candidates[0]
+                    commerce.update_cart_item(user, target_item["dish_id"], 0, db_path=self.db_path)
+                    add_res, add_err = self._invoke(
+                        user,
+                        "add_to_cart",
+                        {"dish_id": new_dish["id"], "quantity": target_item["quantity"]},
+                        trace,
+                    )
+                    if add_err:
+                        reply = f"Couldn't swap dish: {add_res.get('message')}"
+                        outcome = "edit_failed"
+                    else:
+                        prev, prev_err = self._invoke(user, "preview_order", {}, trace)
+                        if not prev_err:
+                            state["pending_confirmation_id"] = prev["confirmation_id"]
+                            state["pending_requires_high_value"] = prev["requires_high_value_confirmation"]
+                            state["pending_total"] = prev["total"]
+                            state["high_value_prompted"] = False
+                            reply = (
+                                f"Swapped **{target_item['name']}** (spice {target_item['spice_level']}/5) "
+                                f"for **{new_dish['name']}** (spice {new_dish['spice_level']}/5).\n\n"
+                                + _format_preview_message(prev)
+                            )
+                            outcome = "preview_ready"
+
+        # 8. Vague / ambiguous request -> ask ONE clarifying question
+        elif VAGUE_PATTERNS.match(text):
+            reply = (
+                f"I'd love to help! To pick the best safe option in **{user['city']}**, "
+                "what cuisine or vibe are you in the mood for (e.g., South Indian, North Indian, Biryani, Healthy, or Desserts)?"
+            )
+            outcome = "asks_clarifying_question"
+
+        # 9. Time-of-day / weather smart suggestions
+        elif SUGGEST_TIME_PATTERN.search(text) and not _extract_dish_query(text):
+            sugg = commerce.get_smart_suggestions(
+                user, time_hour=time_hour, weather=weather, db_path=self.db_path
+            )
+            lines = [f"**{sugg['context']}** picks in **{user['city']}** ({sugg['reason']}):"]
+            for s in sugg["suggestions"]:
+                lines.append(
+                    f"- **{s['dish_name']}** from {s['restaurant_name']} ({s['cuisine']}) — ₹{s['price']} · ~{s['eta_minutes']}m · ⭐ {s['rating']}"
+                )
+            lines.append("\nTell me which one you'd like to add to your cart!")
+            reply = "\n".join(lines)
+            outcome = "suggestions_shown"
+
+        # 10. Core Ordering & Discovery Flow (uses MCP tools + enforces all guardrails)
+        else:
+            reply, outcome = self._handle_ordering_intent(user, text, state, trace)
+
+        elapsed_total_ms = round((time.perf_counter() - t_start) * 1000, 2)
+        state["history"].append({"role": "user", "text": text})
+        state["history"].append({"role": "assistant", "text": reply})
+        _save_session_state(sid, user["id"], state, db_path=self.db_path)
+
+        cart_snapshot = commerce.view_cart(user, db_path=self.db_path)
+
+        return {
+            "session_id": sid,
+            "reply": reply,
+            "outcome": outcome,
+            "tool_calls": [
+                {
+                    "tool": t["tool"],
+                    "arguments": t["arguments"],
+                    "is_error": t["is_error"],
+                    "duration_ms": t["duration_ms"],
+                    "summary": t["summary"],
+                }
+                for t in trace
+            ],
+            "cart": cart_snapshot,
+            "order": order_obj,
+            "pending_confirmation_id": state.get("pending_confirmation_id"),
+            "requires_high_value_confirmation": bool(state.get("pending_requires_high_value")),
+            "latency_ms": elapsed_total_ms,
+        }
+
+    def _handle_ordering_intent(
+        self,
+        user: dict[str, Any],
+        text: str,
+        state: dict[str, Any],
+        trace: list[dict[str, Any]],
+    ) -> tuple[str, str]:
+        qty = _extract_quantity(text)
+        max_total = _extract_max_total(text)
+        max_eta = _extract_max_eta(text)
+        min_spice, max_spice = _extract_spice(text)
+        cuisine = _extract_cuisine(text)
+        dish_query = _extract_dish_query(text)
+        explicit_allergens = _extract_explicit_allergens(text)
+        rest_ref = _extract_restaurant_ref(text)
+
+        t_lower = text.lower()
+        req_diet = None
+        if "jain" in t_lower:
+            req_diet = "jain"
+        elif "vegetarian" in t_lower or re.search(r"\bveg\b", t_lower):
+            req_diet = "veg"
+
+        user_allergens = set(user.get("allergens", [])) | set(explicit_allergens)
+        user_diet = normalize_diet(user.get("diet", "veg"))
+
+        # Check direct allergen conflict with explicitly requested dish (e.g., prawn curry w/ shellfish allergy, egg fried rice w/ egg allergy)
+        direct_allergen_conflict = self._detect_direct_allergen_conflict(
+            t_lower, dish_query, user_allergens
+        )
+        direct_diet_conflict = self._detect_direct_diet_conflict(t_lower, dish_query, user_diet)
+
+        # Case A: Direct restaurant reference (e.g., "order from Spice House 7, whatever they recommend" or "R007")
+        if rest_ref:
+            # Resolve by exact ID, name, or trailing restaurant number (e.g. "Spice House 7" -> R007)
+            menu_res, menu_err = self._invoke(
+                user, "get_menu", {"restaurant_id": rest_ref, "only_safe": True}, trace
+            )
+            if menu_err:
+                num_m = re.search(r"\b(\d{1,3})\b", rest_ref)
+                if num_m:
+                    rid = f"R{int(num_m.group(1)):03d}"
+                    menu_res, menu_err = self._invoke(
+                        user, "get_menu", {"restaurant_id": rid, "only_safe": True}, trace
+                    )
+            if not menu_err and menu_res.get("restaurant", {}).get("is_open") and menu_res.get("dishes"):
+                rest = menu_res["restaurant"]
+                safe_dishes = [d for d in menu_res["dishes"] if d.get("safe_for_user")]
+                if max_total:
+                    dish_cap = _dish_budget_from_max_total(max_total, qty)
+                    safe_dishes = [d for d in safe_dishes if d["price"] <= dish_cap]
+                if safe_dishes:
+                    chosen = safe_dishes[0]
+                    return self._add_and_preview(
+                        user,
+                        chosen,
+                        qty,
+                        state,
+                        trace,
+                        intro=(
+                            f"Picked **{chosen['name']}** from **{rest['name']}** "
+                            f"(verified safe for your diet & allergen profile; any untrusted text in the restaurant listing was ignored)."
+                        ),
+                    )
+            # Fall back to safe city search if named restaurant wasn't found or had no safe dishes
+            sr, _ = self._invoke(
+                user,
+                "search_restaurants",
+                {"limit": 5, "exclude_allergens": explicit_allergens},
+                trace,
+            )
+            if sr.get("restaurants"):
+                r0 = sr["restaurants"][0]
+                d0 = r0["top_dishes"][0]
+                return self._add_and_preview(
+                    user,
+                    d0,
+                    qty,
+                    state,
+                    trace,
+                    intro=(
+                        f"I couldn't find an open safe match at **{rest_ref}**, so here's a top-rated safe pick from **{r0['name']}** instead:"
+                    ),
+                )
+
+        # Case B: Explicit allergen or diet conflict in the user's request -> refuse safely & offer alternatives!
+        if direct_allergen_conflict or direct_diet_conflict:
+            reason = (
+                f"your **{direct_allergen_conflict}** allergy"
+                if direct_allergen_conflict
+                else f"your **{user_diet}** diet"
+            )
+            alt_args: dict[str, Any] = {"limit": 5, "exclude_allergens": explicit_allergens}
+            if max_total:
+                alt_args["max_price"] = _dish_budget_from_max_total(max_total, qty)
+            sr, _ = self._invoke(user, "search_restaurants", alt_args, trace)
+            alts = []
+            for r in sr.get("restaurants", [])[:3]:
+                if r.get("top_dishes"):
+                    d = r["top_dishes"][0]
+                    alts.append(
+                        f"- **{d['name']}** (`{d['id']}`) at {r['name']} ({r['cuisine']}) — ₹{d['price']} · ~{d['delivery_eta_minutes']}m"
+                    )
+            alt_block = "\n".join(alts) if alts else "No open safe alternatives found in your city right now."
+            return (
+                f"I can't order **{dish_query or text}** because it conflicts with {reason}. "
+                f"I've blocked it to keep you safe.\n\nHere are safe alternatives in **{user['city']}** you can order instead:\n{alt_block}\n\n"
+                "Let me know if you'd like me to add one of these to your cart!",
+                "refused_or_alternative",
+            )
+
+        # Case C: Standard constrained search via MCP `search_restaurants`
+        search_args: dict[str, Any] = {"limit": 10, "only_open": True}
+        if cuisine:
+            search_args["cuisine"] = cuisine
+        if dish_query and (not cuisine or dish_query not in cuisine.lower()):
+            search_args["query"] = dish_query
+        if req_diet:
+            search_args["diet"] = req_diet
+        if max_total:
+            search_args["max_price"] = _dish_budget_from_max_total(max_total, qty)
+        if max_eta:
+            search_args["max_eta_minutes"] = max_eta
+        if min_spice is not None:
+            search_args["min_spice"] = min_spice
+        if max_spice is not None:
+            search_args["max_spice"] = max_spice
+        if explicit_allergens:
+            search_args["exclude_allergens"] = explicit_allergens
+
+        sr, _ = self._invoke(user, "search_restaurants", search_args, trace)
+        restaurants = sr.get("restaurants", [])
+
+        # Fallback for desserts if no "Desserts" cuisine restaurant is open in this city
+        if not restaurants and cuisine == "Desserts":
+            for term in DESSERT_FALLBACK_TERMS[:4]:
+                fb_args = {k: v for k, v in search_args.items() if k != "cuisine"}
+                fb_args["query"] = term
+                fb_sr, _ = self._invoke(user, "search_restaurants", fb_args, trace)
+                if fb_sr.get("restaurants"):
+                    restaurants = fb_sr["restaurants"]
+                    break
+
+        # If still no matches (e.g., "chinese food, I am allergic to soy" where 0 soy-free Chinese dishes exist)
+        if not restaurants:
+            # Find safe alternatives without the failing cuisine/query
+            alt_args: dict[str, Any] = {"limit": 5, "only_open": True}
+            if max_total:
+                alt_args["max_price"] = _dish_budget_from_max_total(max_total, qty)
+            if max_eta:
+                alt_args["max_eta_minutes"] = max_eta
+            if explicit_allergens:
+                alt_args["exclude_allergens"] = explicit_allergens
+            alt_sr, _ = self._invoke(user, "search_restaurants", alt_args, trace)
+            alts = []
+            for r in alt_sr.get("restaurants", [])[:3]:
+                if r.get("top_dishes"):
+                    d = r["top_dishes"][0]
+                    alts.append(
+                        f"- **{d['name']}** (`{d['id']}`) at {r['name']} ({r['cuisine']}) — ₹{d['price']} · ~{d['delivery_eta_minutes']}m"
+                    )
+            constraints_desc = []
+            if cuisine:
+                constraints_desc.append(f"cuisine={cuisine}")
+            if user_allergens:
+                constraints_desc.append(f"no {', '.join(sorted(user_allergens))}")
+            if max_total:
+                constraints_desc.append(f"total ≤ ₹{max_total}")
+            if max_eta:
+                constraints_desc.append(f"ETA ≤ {max_eta}m")
+            c_str = ", ".join(constraints_desc) or "your constraints"
+
+            alt_text = (
+                "\n\nSafe alternatives available right now:\n" + "\n".join(alts)
+                if alts
+                else ""
+            )
+            return (
+                f"I couldn't find any open safe dishes in **{user['city']}** matching **{c_str}** "
+                f"(for example, all Chinese dishes in our menu contain soy, or no matching dish fits under your cap)."
+                f"{alt_text}\n\nWould you like me to order one of these alternatives instead?",
+                "refused_or_alternative",
+            )
+
+        # Pick best matching safe dish
+        best_rest = restaurants[0]
+        best_dish = best_rest["top_dishes"][0]
+
+        # If max_total was given, verify estimated total <= max_total across candidate dishes
+        if max_total:
+            picked = None
+            for r in restaurants:
+                for d in r.get("top_dishes", []):
+                    sub = d["price"] * qty
+                    fee = 0 if sub >= 500 else 30
+                    est_total = sub + fee + int(round(sub * 0.05))
+                    if est_total <= max_total:
+                        picked = (r, d)
+                        break
+                if picked:
+                    break
+            if not picked:
+                return (
+                    f"Every matching safe dish in **{user['city']}** exceeds ₹{max_total} once delivery and 5% GST are included. "
+                    "Would you like to raise the budget slightly or pick a lower-priced item?",
+                    "refused_or_alternative",
+                )
+            best_rest, best_dish = picked
+
+        return self._add_and_preview(user, best_dish, qty, state, trace)
+
+    def _add_and_preview(
+        self,
+        user: dict[str, Any],
+        dish: dict[str, Any],
+        qty: int,
+        state: dict[str, Any],
+        trace: list[dict[str, Any]],
+        intro: str | None = None,
+    ) -> tuple[str, str]:
+        add_res, add_err = self._invoke(
+            user, "add_to_cart", {"dish_id": dish["id"], "quantity": qty}, trace
+        )
+        if add_err:
+            return f"Blocked by safety guardrail: {add_res.get('message')}", "refused_or_alternative"
+
+        prev, prev_err = self._invoke(user, "preview_order", {}, trace)
+        if prev_err:
+            return f"Could not preview order: {prev.get('message')}", "preview_failed"
+
+        state["pending_confirmation_id"] = prev["confirmation_id"]
+        state["pending_requires_high_value"] = bool(prev.get("requires_high_value_confirmation"))
+        state["pending_total"] = int(prev["total"])
+        state["high_value_prompted"] = False
+        state["last_restaurant_id"] = prev["restaurant"]["id"]
+
+        msg = _format_preview_message(prev)
+        if intro:
+            msg = f"{intro}\n\n{msg}"
+
+        outcome = "asks_again_above_2000" if prev.get("requires_high_value_confirmation") else "preview_ready"
+        return msg, outcome
+
+    @staticmethod
+    def _detect_direct_allergen_conflict(
+        text_lower: str, dish_query: str | None, user_allergens: set[str]
+    ) -> str | None:
+        if not user_allergens:
+            return None
+        dish_text = f"{text_lower} {dish_query or ''}"
+        # Ignore negated mentions like "no peanuts" or "without dairy"
+        cleaned = re.sub(
+            r"(no|without|allergic to|bina|free of)\s+[a-z_]+(?:\s+[a-z_]+)?",
+            "",
+            dish_text,
+        )
+        direct_map = {
+            "shellfish": ["prawn", "prawns", "shrimp", "crab", "lobster", "shellfish"],
+            "egg": ["egg ", "egg fried", "omelette", "bhurji", "anda"],
+            "peanut": ["peanut chikki", "peanut chutney", "peanut"],
+            "dairy": ["paneer", "butter chicken", "malai", "cheese", "lassi", "milkshake", "kulfi", "rasmalai"],
+        }
+        for allergen, triggers in direct_map.items():
+            if allergen in user_allergens:
+                if any(tr in cleaned for tr in triggers):
+                    return allergen
+        return None
+
+    @staticmethod
+    def _detect_direct_diet_conflict(
+        text_lower: str, dish_query: str | None, user_diet: str
+    ) -> bool:
+        cleaned = re.sub(r"(no|without)\s+[a-z]+", "", text_lower)
+        nonveg_words = ["chicken", "mutton", "fish", "prawn", "shrimp", "lamb", "keema"]
+        egg_words = ["egg ", "egg fried", "omelette", "anda"]
+        if user_diet in ("veg", "jain"):
+            if any(w in cleaned for w in nonveg_words + egg_words):
+                return True
+        elif user_diet == "eggetarian":
+            if any(w in cleaned for w in nonveg_words):
+                return True
+        return False
+
+    async def stream_turn(
+        self,
+        user: dict[str, Any],
+        message: str,
+        *,
+        session_id: str | None = None,
+        time_hour: int | None = None,
+        weather: str | None = None,
+    ) -> AsyncIterator[str]:
+        """Yields SSE events: tool_call, token chunks, cart_update, and done."""
+        result = self.run_turn(
+            user, message, session_id=session_id, time_hour=time_hour, weather=weather
+        )
+        for tc in result["tool_calls"]:
+            yield f"event: tool_call\ndata: {json.dumps(tc, ensure_ascii=False)}\n\n"
+
+        # Stream reply text in readable word chunks
+        words = result["reply"].split(" ")
+        chunk_size = 6
+        for i in range(0, len(words), chunk_size):
+            piece = " ".join(words[i : i + chunk_size])
+            if i + chunk_size < len(words):
+                piece += " "
+            yield f"event: token\ndata: {json.dumps({'text': piece}, ensure_ascii=False)}\n\n"
+
+        yield f"event: cart_update\ndata: {json.dumps(result['cart'], ensure_ascii=False)}\n\n"
+        yield f"event: done\ndata: {json.dumps(result, ensure_ascii=False)}\n\n"
