@@ -358,12 +358,12 @@ def _call_optional_llm(
                 else "https://api.openai.com/v1/chat/completions"
             )
             api_key = GROQ_API_KEY if is_groq else OPENAI_API_KEY
-            model = "llama-3.3-70b-versatile" if is_groq else "gpt-4o-mini"
+            model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b") if is_groq else "gpt-4o-mini"
             messages = [{"role": "system", "content": sys_prompt}]
             for h in recent:
                 messages.append({"role": h.get("role", "user"), "content": h.get("text", "")[:400]})
             messages.append({"role": "user", "content": text})
-            payload = {"model": model, "messages": messages, "temperature": 0.6, "max_tokens": 240}
+            payload = {"model": model, "messages": messages, "temperature": 0.6, **({"max_completion_tokens": 500, "reasoning_effort": "low"} if is_groq else {"max_tokens": 240})}
             req = urllib.request.Request(
                 url,
                 data=json.dumps(payload).encode("utf-8"),
