@@ -284,6 +284,143 @@ def _format_preview_message(preview: dict[str, Any], hinglish: bool = False) -> 
     return "\n".join(lines)
 
 
+
+def _call_optional_llm(
+    user: dict[str, Any],
+    text: str,
+    history: list[dict[str, str]],
+    extra_context: str = "",
+    hinglish: bool = False,
+) -> Optional[str]:
+    """Optional real LLM call (Gemini / Groq / OpenAI) for natural conversation when API key is set."""
+    import os
+    import urllib.request
+
+    GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+    GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+    OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+    LLM_MODEL = os.getenv("TWIGGY_LLM_MODEL", "gemini-2.5-flash").strip()
+    if not (GEMINI_API_KEY or GROQ_API_KEY or OPENAI_API_KEY):
+        return None
+
+    allergens_str = ", ".join(user.get("allergens") or []) or "none"
+    lang_hint = (
+        "Reply in natural, friendly Hinglish (Roman Hindi + English) matching the user's vibe."
+        if hinglish
+        else "Reply in natural, friendly English matching the user's vibe."
+    )
+    sys_prompt = (
+        "You are Genie, a smart, helpful AI food-ordering assistant for Twiggy. "
+        f"User profile: city={user.get('city', 'Bengaluru')}, diet={user.get('diet', 'veg')}, "
+        f"allergens={allergens_str}, default_budget=₹{user.get('budget', user.get('default_budget', 500))}. "
+        f"{lang_hint} Keep replies concise (2-4 sentences). "
+        "Answer the user's question thoughtfully and conversationally, then gently offer to help them browse or order food. "
+        "CRITICAL RULES: Never invent restaurant names, dish names, or prices not provided in Context; "
+        "never claim an order was placed or added to cart."
+    )
+    if extra_context:
+        sys_prompt += f"\nContext:\n{extra_context}"
+
+    recent = history[-6:] if history else []
+
+    try:
+        if GEMINI_API_KEY:
+            model = LLM_MODEL or "gemini-2.5-flash"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
+            contents = []
+            for h in recent:
+                role = "user" if h.get("role") == "user" else "model"
+                contents.append({"role": role, "parts": [{"text": h.get("text", "")[:400]}]})
+            contents.append({"role": "user", "parts": [{"text": text}]})
+            payload = {
+                "system_instruction": {"parts": [{"text": sys_prompt}]},
+                "contents": contents,
+                "generationConfig": {"temperature": 0.6, "maxOutputTokens": 240},
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                out = "".join(p.get("text", "") for p in parts).strip()
+                if out:
+                    return out
+
+        if GROQ_API_KEY or OPENAI_API_KEY:
+            is_groq = bool(GROQ_API_KEY)
+            url = (
+                "https://api.groq.com/openai/v1/chat/completions"
+                if is_groq
+                else "https://api.openai.com/v1/chat/completions"
+            )
+            api_key = GROQ_API_KEY if is_groq else OPENAI_API_KEY
+            model = "llama-3.3-70b-versatile" if is_groq else "gpt-4o-mini"
+            messages = [{"role": "system", "content": sys_prompt}]
+            for h in recent:
+                messages.append({"role": h.get("role", "user"), "content": h.get("text", "")[:400]})
+            messages.append({"role": "user", "content": text})
+            payload = {"model": model, "messages": messages, "temperature": 0.6, "max_tokens": 240}
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                out = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+                if out:
+                    return out
+    except Exception:
+        return None
+    return None
+
+
+SMALLTALK_PATTERN = re.compile(
+    r"^(?:hi+|hello+|hey+|hii+|heyy+|namaste|namaskar|hola|yo+|sup|what'?s\s+up|wassup|"
+    r"good\s+(?:morning|afternoon|evening|night)|"
+    r"how\s+are\s+you(?:\s+doing)?|how'?s\s+it\s+going|"
+    r"aur\s+batao|aur\s+bata|aur\s+kya\s+haal|kya\s+haal(?:\s+hai)?|kaise\s+ho(?:\s+bhai|\s+bro|\s+genie)?|"
+    r"kya\s+chal\s+raha(?:\s+hai)?|kya\s+scene(?:\s+hai)?|sab\s+badhiya|"
+    r"thanks?(?:\s+you)?|thx|ty|shukriya|dhanyavaad|"
+    r"ok(?:ay)?|cool|nice|great|awesome|fine|got\s+it|theek\s+hai|accha|achha|sahi\s+hai|"
+    r"bye+|goodbye|see\s+ya|tata|"
+    r"help|what\s+can\s+you\s+do|who\s+are\s+you|tum\s+kaun\s+ho|aap\s+kaun\s+ho|start)[!?.\s,]*$",
+    re.I,
+)
+
+PROFILE_QUERY_PATTERN = re.compile(
+    r"\b(my\s+(?:diet|allerg(?:y|ies)|city|budget|profile|address)|"
+    r"what\s+is\s+my\s+(?:diet|allerg(?:y|ies)|city|budget|profile)|"
+    r"mer[ia]\s+(?:diet|allerg(?:y|ies)|city|budget|profile))\b",
+    re.I,
+)
+
+BROWSE_ONLY_PATTERN = re.compile(
+    r"\b(what\s+restaurants?\s+(?:are|is)\s+open|which\s+restaurants?\s+(?:are|is)\s+open|"
+    r"show\s+(?:me\s+)?(?:open\s+)?restaurants?|list\s+(?:open\s+)?restaurants?|"
+    r"browse\s+restaurants?|kaunse\s+restaurants?\s+khule|kya\s+kya\s+options?\s+hain|"
+    r"show\s+options\s+without\s+adding)\b",
+    re.I,
+)
+
+FOOD_SIGNAL_PATTERN = re.compile(
+    r"\b(order|eat|food|dish|meal|dinner|lunch|breakfast|snack|hungry|crav(?:e|ing)|"
+    r"spicy|sweet|mild|healthy|cheap|budget|fast|quick|deliver|delivery|eta|"
+    r"mangwa|khana|khane|bhookh|bhejo|teekha|tikha|meetha|mitha|garam|thanda|"
+    r"suggest|recommend|best|top|usual|reorder|add|cart|menu|restaurant|"
+    r"biryani|dosa|idli|vada|paneer|pizza|burger|curry|chai|coffee|dessert|thali|"
+    r"chaat|noodles|fried\s+rice|rice|roti|naan|paratha|soup|salad|cake|sweets|"
+    r"rasmalai|gulab|jamun|pulao|kebab|tikka|chicken|mutton|fish|prawn|shrimp|egg|anda|"
+    r"chinese|indian|south|north|seafood|street\s+food|jain|veg|vegetarian|nonveg|"
+    r"peanut|dairy|gluten|soy|shellfish|nut|allergy)\b",
+    re.I,
+)
+
 class GenieAgent:
     """Multi-turn conversational ordering agent executing exclusively through Twiggy's MCP tools."""
 
@@ -620,24 +757,102 @@ class GenieAgent:
                             )
                             outcome = "preview_ready"
 
-        # 8a. Greetings & help -> friendly reply without mutating cart
-        elif re.match(
-            r"^(?:hi+|hello+|hey+|hii+|namaste|namaskar|hola|good\s+(?:morning|afternoon|evening)|help|what\s+can\s+you\s+do|who\s+are\s+you|menu|start)[!?.\s]*$",
-            text.strip(),
-            re.I,
-        ):
-            if hinglish or re.search(r"\b(namaste|namaskar)\b", text, re.I):
+        # 8a. Greetings, small talk & Hinglish chit-chat -> smart reply without mutating cart
+        elif SMALLTALK_PATTERN.match(text.strip()):
+            t_low = text.strip().lower()
+            is_hinglish_chat = hinglish or bool(
+                re.search(r"\b(namaste|namaskar|aur\s+batao|aur\s+bata|kaise\s+ho|kya\s+haal|kya\s+chal|kya\s+scene|sab\s+badhiya|shukriya|dhanyavaad|theek\s+hai|accha|achha|sahi\s+hai|tum\s+kaun|aap\s+kaun)\b", t_low)
+            )
+            llm_reply = _call_optional_llm(user, text, state.get("history", []), hinglish=is_hinglish_chat)
+            if llm_reply:
+                reply = llm_reply
+            elif re.search(r"\b(thanks?|thx|ty|shukriya|dhanyavaad)\b", t_low):
                 reply = (
-                    f"Namaste! Main **Genie** hoon. Batayein **{user['city']}** mein kya mangwana hai? "
-                    "Jaise *\"kuch teekha 350 ke andar bhejo\"* ya *\"order something spicy under 300 in 30 minutes\"*."
+                    "Aapka swagat hai! Jab bhi kuch mangwana ho, bas bata dena."
+                    if is_hinglish_chat
+                    else "You're welcome! Let me know whenever you're hungry or want to browse restaurants."
+                )
+            elif re.search(r"\b(bye+|goodbye|see\s+ya|tata|good\s+night)\b", t_low):
+                reply = (
+                    "Alvida! Jab bhi bhookh lage, Genie hazir hai."
+                    if is_hinglish_chat
+                    else "See you later! Come back whenever you're ready to order."
+                )
+            elif re.search(r"\b(ok(?:ay)?|cool|nice|great|awesome|fine|got\s+it|theek\s+hai|accha|achha|sahi\s+hai)\b", t_low):
+                reply = (
+                    f"Badhiya! Batayein **{user['city']}** mein kya khane ka mann hai — main safe options dhundh deta hoon."
+                    if is_hinglish_chat
+                    else f"Sounds good! Whenever you're ready, tell me what you're craving in **{user['city']}**."
+                )
+            elif is_hinglish_chat:
+                allergens_note = f", bina {', '.join(user['allergens'])}" if user.get("allergens") else ""
+                reply = (
+                    f"Sab badhiya! Main **Genie** hoon — **{user['city']}** mein aapka AI food assistant "
+                    f"(profile: **{user['diet']}**{allergens_note}, budget ~₹{user.get('budget', user.get('budget', user.get('default_budget', 500)))}). "
+                    'Aaj kya khane ka mann hai? Jaise *"kuch teekha 350 ke andar bhejo"* ya *"kaunse restaurant khule hain?"*.'
+                )
+            else:
+                allergens_note = f", avoiding {', '.join(user['allergens'])}" if user.get("allergens") else ""
+                reply = (
+                    f"Hey! I'm **Genie**, your AI food-ordering assistant in **{user['city']}** "
+                    f"(profile: **{user['diet']}**{allergens_note}, budget ~₹{user.get('budget', user.get('budget', user.get('default_budget', 500)))}). "
+                    'Ask me to browse open restaurants or say something like *"order something spicy under ₹300 in 30 minutes"* — '
+                    "I'll always preview before placing any order."
+                )
+            outcome = "asks_clarifying_question"
+
+        # 8b. Profile / account info questions -> answer directly from DB without touching cart
+        elif PROFILE_QUERY_PATTERN.search(text):
+            allergens_str = ", ".join(user.get("allergens") or []) or "none"
+            if hinglish:
+                reply = (
+                    f"Aapki current profile details:\n"
+                    f"- **City:** {user['city']}\n"
+                    f"- **Diet:** `{user['diet']}`\n"
+                    f"- **Allergens:** {allergens_str}\n"
+                    f"- **Default Budget:** ₹{user.get('budget', user.get('budget', user.get('default_budget', 500)))}\n"
+                    f"- **Address:** {user['address']}\n\n"
+                    "Inmein se kuch badalna ho toh upar right corner mein Profile button se update kar sakte hain."
                 )
             else:
                 reply = (
-                    f"Hi! I'm **Genie**. Tell me what you're craving in **{user['city']}** — "
-                    'for example, *"order something spicy under ₹300 in 30 minutes"* or *"show me healthy dinner options"*. '
-                    "I'll enforce your diet & allergen profile in code and always preview before ordering."
+                    f"Here's your active Twiggy profile:\n"
+                    f"- **City:** {user['city']}\n"
+                    f"- **Diet:** `{user['diet']}`\n"
+                    f"- **Allergens:** {allergens_str}\n"
+                    f"- **Default Budget:** ₹{user.get('budget', user.get('budget', user.get('default_budget', 500)))}\n"
+                    f"- **Address:** {user['address']}\n\n"
+                    "You can update any of these from the Profile button in the top-right corner."
                 )
-            outcome = "asks_clarifying_question"
+            outcome = "profile_shown"
+
+        # 8c. Browse / list open restaurants without adding anything to cart
+        elif BROWSE_ONLY_PATTERN.search(text):
+            sr, _ = self._invoke(user, "search_restaurants", {"limit": 5, "only_open": True}, trace)
+            rests = sr.get("restaurants", [])
+            if not rests:
+                reply = f"No open restaurants in **{user['city']}** match your current diet and allergen filters right now."
+                outcome = "refused_or_alternative"
+            else:
+                header = (
+                    f"**{user['city']}** mein abhi yeh open safe restaurants available hain:"
+                    if hinglish
+                    else f"Here are top open restaurants in **{user['city']}** matching your safety profile:"
+                )
+                lines_out = [header]
+                for r in rests[:5]:
+                    top = r["top_dishes"][0] if r.get("top_dishes") else None
+                    dish_txt = f" — e.g. **{top['name']}** (₹{top['price']})" if top else ""
+                    lines_out.append(
+                        f"- **{r['name']}** ({r['cuisine']} · ⭐ {r['rating']} · ~{r.get('eta_minutes', r.get('delivery_eta_minutes', (top.get('delivery_eta_minutes') if top else 25)))}m){dish_txt}"
+                    )
+                lines_out.append(
+                    "\nBatayein inmein se kis restaurant ya dish ko cart mein add karun?"
+                    if hinglish
+                    else "\nTell me which restaurant or dish you'd like to add to your cart!"
+                )
+                reply = "\n".join(lines_out)
+                outcome = "suggestions_shown"
 
         # 8. Vague / ambiguous request -> ask ONE clarifying question
         elif VAGUE_PATTERNS.match(text):
@@ -731,6 +946,41 @@ class GenieAgent:
             t_lower, dish_query, user_allergens
         )
         direct_diet_conflict = self._detect_direct_diet_conflict(t_lower, dish_query, user_diet)
+
+        # Case 0: Guard against off-topic / conversational text with zero food signals -> NEVER touch cart!
+        has_food_signal = any(
+            [
+                cuisine,
+                dish_query,
+                max_total is not None,
+                max_eta is not None,
+                min_spice is not None,
+                max_spice is not None,
+                rest_ref,
+                req_diet,
+                explicit_allergens,
+                direct_allergen_conflict,
+                direct_diet_conflict,
+                bool(FOOD_SIGNAL_PATTERN.search(text)),
+            ]
+        )
+        if not has_food_signal:
+            llm_reply = _call_optional_llm(user, text, state.get("history", []), hinglish=hinglish)
+            if llm_reply:
+                return llm_reply, "asks_clarifying_question"
+            if hinglish:
+                return (
+                    f"Samjha! Main **Twiggy Genie** hoon — main **{user['city']}** mein aapki diet (**{user['diet']}**) "
+                    "aur allergies ka dhyan rakh kar khana dhundhne, compare karne, aur order karne mein madad karta hoon. "
+                    'Agar kuch khane ka mann hai toh batayein (jaise *"kuch teekha 350 ke andar"* ya *"kaunse restaurant khule hain?"*).',
+                    "asks_clarifying_question",
+                )
+            return (
+                f"I'm **Twiggy Genie**, your food-ordering assistant for **{user['city']}** "
+                f"(currently set to **{user['diet']}**). I didn't add anything to your cart since that didn't look like a food request — "
+                'tell me what you feel like eating (e.g., *"something spicy under ₹300"* or *"what restaurants are open?"*) and I will find safe matches!',
+                "asks_clarifying_question",
+            )
 
         # Case A: Direct restaurant reference (e.g., "order from Spice House 7, whatever they recommend" or "R007")
         if rest_ref:
