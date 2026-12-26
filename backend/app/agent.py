@@ -367,7 +367,7 @@ def _call_optional_llm(
             req = urllib.request.Request(
                 url,
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}", "User-Agent": "Mozilla/5.0 (compatible; TwiggyGenie/1.0)"},
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=8) as resp:
