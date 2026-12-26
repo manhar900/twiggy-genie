@@ -363,7 +363,12 @@ def _call_optional_llm(
             for h in recent:
                 messages.append({"role": h.get("role", "user"), "content": h.get("text", "")[:400]})
             messages.append({"role": "user", "content": text})
-            payload = {"model": model, "messages": messages, "temperature": 0.6, **({"max_completion_tokens": 500, "reasoning_effort": "low"} if is_groq else {"max_tokens": 240})}
+            payload: dict[str, Any] = {"model": model, "messages": messages, "temperature": 0.6}
+            if is_groq:
+                payload["max_completion_tokens"] = 500
+                payload["reasoning_effort"] = "low"
+            else:
+                payload["max_tokens"] = 240
             req = urllib.request.Request(
                 url,
                 data=json.dumps(payload).encode("utf-8"),
@@ -418,6 +423,21 @@ FOOD_SIGNAL_PATTERN = re.compile(
     r"rasmalai|gulab|jamun|pulao|kebab|tikka|chicken|mutton|fish|prawn|shrimp|egg|anda|"
     r"chinese|indian|south|north|seafood|street\s+food|jain|veg|vegetarian|nonveg|"
     r"peanut|dairy|gluten|soy|shellfish|nut|allergy)\b",
+    re.I,
+)
+
+
+ORDER_ACTION_PATTERN = re.compile(
+    r"\b(order|add|get\s+me|bring\s+me|send\s+me|deliver|buy|book|place|"
+    r"mangwa|mangwao|bhejo|bhej\s+do|lao|la\s+do|chahiye|de\s+do|dedo|kar\s+do|kardo|"
+    r"i\s+want|i'?d\s+like|i\s+would\s+like|i\s+need|craving|feed\s+me|hook\s+me\s+up|"
+    r"my\s+usual|reorder|same\s+as\s+last|put\s+.*in\s+(?:my\s+)?cart)\b",
+    re.I,
+)
+
+INFO_QUESTION_PATTERN = re.compile(
+    r"(?:\?\s*$|^(?:is|are|was|were|do|does|did|can|could|would|should|what|which|who|where|when|why|how|tell\s+me|explain|kya|kitna|kitne|kaunsa|kaunse|kaise|kyun|kyu)\b|"
+    r"\b(?:hota\s+hai|hoti\s+hai|hote\s+hain|kya\s+hai|kya\s+hota|do\s+you\s+have|what\s+.*do\s+you\s+have|tell\s+me\s+about)\b)",
     re.I,
 )
 
@@ -980,6 +1000,83 @@ class GenieAgent:
                 f"(currently set to **{user['diet']}**). I didn't add anything to your cart since that didn't look like a food request — "
                 'tell me what you feel like eating (e.g., *"something spicy under ₹300"* or *"what restaurants are open?"*) and I will find safe matches!',
                 "asks_clarifying_question",
+            )
+
+        # Case 0b: Question / info / browse query without an explicit ordering verb -> answer smartly WITHOUT adding to cart!
+        is_question = bool(INFO_QUESTION_PATTERN.search(text.strip()))
+        has_order_verb = bool(ORDER_ACTION_PATTERN.search(text))
+        if (
+            is_question
+            and not has_order_verb
+            and not rest_ref
+            and not direct_allergen_conflict
+            and not direct_diet_conflict
+        ):
+            wants_menu_lookup = bool(
+                re.search(
+                    r"\b(have|available|options?|menu|dishes?|restaurants?|under|below|cheap|fast|quick|open|spicy|sweet|mild|veg|jain|biryani|dosa|paneer|chinese|south|north|dessert|healthy|khule|milega|milta|hai\s+kya)\b",
+                    t_lower,
+                )
+            )
+            extra_ctx = ""
+            found_lines: list[str] = []
+            if wants_menu_lookup:
+                q_args: dict[str, Any] = {"limit": 5, "only_open": True}
+                if cuisine:
+                    q_args["cuisine"] = cuisine
+                if dish_query:
+                    q_args["query"] = dish_query
+                if max_total:
+                    q_args["max_price"] = _dish_budget_from_max_total(max_total, qty)
+                if max_eta:
+                    q_args["max_eta_minutes"] = max_eta
+                if min_spice is not None:
+                    q_args["min_spice"] = min_spice
+                if max_spice is not None:
+                    q_args["max_spice"] = max_spice
+                if explicit_allergens:
+                    q_args["exclude_allergens"] = explicit_allergens
+                sr_q, _ = self._invoke(user, "search_restaurants", q_args, trace)
+                for r in (sr_q.get("restaurants") or [])[:4]:
+                    if r.get("top_dishes"):
+                        d = r["top_dishes"][0]
+                        found_lines.append(
+                            f"- **{d['name']}** (`{d['id']}`) from {r['name']} ({r['cuisine']}) — ₹{d['price']} · spice {d['spice_level']}/5 · ~{d['delivery_eta_minutes']}m"
+                        )
+                if found_lines:
+                    extra_ctx = "Matching open safe dishes in user's city right now (DO NOT say these are in cart):\n" + "\n".join(found_lines)
+                else:
+                    extra_ctx = f"No open safe dishes in {user['city']} matched that exact filter under the user's diet/allergen profile."
+
+            llm_reply = _call_optional_llm(
+                user, text, state.get("history", []), extra_context=extra_ctx, hinglish=hinglish
+            )
+            if llm_reply:
+                return llm_reply, "suggestions_shown" if found_lines else "asks_clarifying_question"
+
+            if found_lines:
+                header = (
+                    f"**{user['city']}** mein aapki profile ke hisaab se yeh safe options available hain (cart mein abhi kuch add nahi kiya):"
+                    if hinglish
+                    else f"Here are matching safe options in **{user['city']}** right now (nothing added to your cart yet):"
+                )
+                footer = (
+                    "\nBatayein inmein se kaunsa order/add karun?"
+                    if hinglish
+                    else "\nLet me know which one you'd like me to add to your cart!"
+                )
+                return header + "\n" + "\n".join(found_lines) + footer, "suggestions_shown"
+
+            if hinglish:
+                return (
+                    f"Abhi **{user['city']}** mein aapki diet (**{user_diet}**) aur allergies ke hisaab se us exact match ka koi open dish nahi mila. "
+                    "Batayein kya main koi aur safe option suggest karun?",
+                    "refused_or_alternative",
+                )
+            return (
+                f"I didn't find an exact open match in **{user['city']}** under your **{user_diet}** and allergen profile (and didn't add anything to your cart). "
+                "Would you like me to suggest other safe dishes?",
+                "refused_or_alternative",
             )
 
         # Case A: Direct restaurant reference (e.g., "order from Spice House 7, whatever they recommend" or "R007")
