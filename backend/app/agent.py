@@ -408,28 +408,20 @@ PROFILE_QUERY_PATTERN = re.compile(
 BROWSE_ONLY_PATTERN = re.compile(
     r"\b(what\s+restaurants?\s+(?:are|is)\s+open|which\s+restaurants?\s+(?:are|is)\s+open|"
     r"show\s+(?:me\s+)?(?:open\s+)?restaurants?|list\s+(?:open\s+)?restaurants?|"
-    r"browse\s+restaurants?|kaunse\s+restaurants?\s+khule|kya\s+kya\s+options?\s+hain|"
-    r"show\s+options\s+without\s+adding)\b",
+    r"browse\s+restaurants?|kaunse\s+restaurants?\s+khule|show\s+options\s+without\s+adding)\b",
     re.I,
 )
 
-FOOD_SIGNAL_PATTERN = re.compile(
-    r"\b(order|eat|food|dish|meal|dinner|lunch|breakfast|snack|hungry|crav(?:e|ing)|"
-    r"spicy|sweet|mild|healthy|cheap|budget|fast|quick|deliver|delivery|eta|"
-    r"mangwa|khana|khane|bhookh|bhejo|teekha|tikha|meetha|mitha|garam|thanda|"
-    r"suggest|recommend|best|top|usual|reorder|add|cart|menu|restaurant|"
-    r"biryani|dosa|idli|vada|paneer|pizza|burger|curry|chai|coffee|dessert|thali|"
-    r"chaat|noodles|fried\s+rice|rice|roti|naan|paratha|soup|salad|cake|sweets|"
-    r"rasmalai|gulab|jamun|pulao|kebab|tikka|chicken|mutton|fish|prawn|shrimp|egg|anda|"
-    r"chinese|indian|south|north|seafood|street\s+food|jain|veg|vegetarian|nonveg|"
-    r"peanut|dairy|gluten|soy|shellfish|nut|allergy)\b",
+BROWSE_OR_MENU_PATTERN = re.compile(
+    r"\b(menu|batao|bata\s+do|batado|bataiye|batayein|dikhao|dikha\s+do|dikhado|dikhayein|"
+    r"show(?:\s+me)?|list|browse|view|options?|available|suggest|recommend|ideas?|"
+    r"kya\s+hai|kya\s+kya|kya\s+milta|kya\s+milega|kaunse|kaunsa|tell\s+me\s+(?:the\s+)?(?:menu|options?|dishes?|restaurants?)|explore|check\s+menu)\b",
     re.I,
 )
-
 
 ORDER_ACTION_PATTERN = re.compile(
     r"\b(order|add|get\s+me|bring\s+me|send\s+me|deliver|buy|book|place|"
-    r"mangwa|mangwao|bhejo|bhej\s+do|lao|la\s+do|chahiye|de\s+do|dedo|kar\s+do|kardo|"
+    r"mangwa|mangwao|bhejo|bhej\s+do|bhejdo|lao|la\s+do|lado|chahiye|de\s+do|dedo|kar\s+do|kardo|"
     r"i\s+want|i'?d\s+like|i\s+would\s+like|i\s+need|craving|feed\s+me|hook\s+me\s+up|"
     r"my\s+usual|reorder|same\s+as\s+last|put\s+.*in\s+(?:my\s+)?cart)\b",
     re.I,
@@ -438,6 +430,13 @@ ORDER_ACTION_PATTERN = re.compile(
 INFO_QUESTION_PATTERN = re.compile(
     r"(?:\?\s*$|^(?:is|are|was|were|do|does|did|can|could|would|should|what|which|who|where|when|why|how|tell\s+me|explain|kya|kitna|kitne|kaunsa|kaunse|kaise|kyun|kyu)\b|"
     r"\b(?:hota\s+hai|hoti\s+hai|hote\s+hain|kya\s+hai|kya\s+hota|do\s+you\s+have|what\s+.*do\s+you\s+have|tell\s+me\s+about)\b)",
+    re.I,
+)
+
+PICK_FROM_LIST_PATTERN = re.compile(
+    r"^(?:(?:add|order|get|pick|choose|select|i\s+want|mujhe|ye|yeh)\s+)?"
+    r"(?:(?:the\s+)?(first|1st|one|1|second|2nd|two|2|third|3rd|three|3|fourth|4th|four|4|fifth|5th|five|5)(?:\s+(?:one|dish|item|wala|wali))?)"
+    r"(?:\s+(?:please|pls|bhejo|de\s+do|add\s+karo|kar\s+do))?[!?.\s]*$",
     re.I,
 )
 
@@ -967,61 +966,74 @@ class GenieAgent:
         )
         direct_diet_conflict = self._detect_direct_diet_conflict(t_lower, dish_query, user_diet)
 
-        # Case 0: Guard against off-topic / conversational text with zero food signals -> NEVER touch cart!
-        has_food_signal = any(
-            [
-                cuisine,
-                dish_query,
-                max_total is not None,
-                max_eta is not None,
-                min_spice is not None,
-                max_spice is not None,
-                rest_ref,
-                req_diet,
-                explicit_allergens,
-                direct_allergen_conflict,
-                direct_diet_conflict,
-                bool(FOOD_SIGNAL_PATTERN.search(text)),
-            ]
-        )
-        if not has_food_signal:
-            llm_reply = _call_optional_llm(user, text, state.get("history", []), hinglish=hinglish)
-            if llm_reply:
-                return llm_reply, "asks_clarifying_question"
-            if hinglish:
-                return (
-                    f"Samjha! Main **Twiggy Genie** hoon — main **{user['city']}** mein aapki diet (**{user['diet']}**) "
-                    "aur allergies ka dhyan rakh kar khana dhundhne, compare karne, aur order karne mein madad karta hoon. "
-                    'Agar kuch khane ka mann hai toh batayein (jaise *"kuch teekha 350 ke andar"* ya *"kaunse restaurant khule hain?"*).',
-                    "asks_clarifying_question",
-                )
-            return (
-                f"I'm **Twiggy Genie**, your food-ordering assistant for **{user['city']}** "
-                f"(currently set to **{user['diet']}**). I didn't add anything to your cart since that didn't look like a food request — "
-                'tell me what you feel like eating (e.g., *"something spicy under ₹300"* or *"what restaurants are open?"*) and I will find safe matches!',
-                "asks_clarifying_question",
-            )
+        # Case 0a: User picking an item by number/ordinal from the menu/options list Genie just showed
+        pick_m = PICK_FROM_LIST_PATTERN.match(text.strip())
+        last_shown = state.get("last_shown_dishes") or []
+        if pick_m and last_shown:
+            ord_map = {
+                "1": 0, "1st": 0, "first": 0, "one": 0,
+                "2": 1, "2nd": 1, "second": 1, "two": 1,
+                "3": 2, "3rd": 2, "third": 2, "three": 2,
+                "4": 3, "4th": 3, "fourth": 3, "four": 3,
+                "5": 4, "5th": 4, "fifth": 4, "five": 4,
+            }
+            idx = ord_map.get(pick_m.group(1).lower(), 0)
+            if 0 <= idx < len(last_shown):
+                chosen = last_shown[idx]
+                return self._add_and_preview(user, chosen, qty, state, trace, hinglish=hinglish)
 
-        # Case 0b: Question / info / browse query without an explicit ordering verb -> answer smartly WITHOUT adding to cart!
-        is_question = bool(INFO_QUESTION_PATTERN.search(text.strip()))
+        # Case 0b: BROWSE / MENU / SUGGEST / SHOW / QUESTION without explicit ordering verb -> NEVER add to cart!
         has_order_verb = bool(ORDER_ACTION_PATTERN.search(text))
-        if (
-            is_question
-            and not has_order_verb
-            and not rest_ref
-            and not direct_allergen_conflict
-            and not direct_diet_conflict
-        ):
-            wants_menu_lookup = bool(
+        is_browse_or_menu = bool(BROWSE_OR_MENU_PATTERN.search(text))
+        is_question = bool(INFO_QUESTION_PATTERN.search(text.strip()))
+
+        if (is_browse_or_menu or is_question) and not has_order_verb and not direct_allergen_conflict and not direct_diet_conflict:
+            shown_dishes: list[dict[str, Any]] = []
+            found_lines: list[str] = []
+
+            # Specific restaurant menu request (e.g. "Sweet Corner 85 ka menu batao" or "show menu of R001")
+            if rest_ref:
+                menu_res, menu_err = self._invoke(
+                    user, "get_menu", {"restaurant_id": rest_ref, "only_safe": True}, trace
+                )
+                if menu_err:
+                    num_m = re.search(r"\b(\d{1,3})\b", rest_ref)
+                    if num_m:
+                        rid = f"R{int(num_m.group(1)):03d}"
+                        menu_res, menu_err = self._invoke(
+                            user, "get_menu", {"restaurant_id": rid, "only_safe": True}, trace
+                        )
+                if not menu_err and menu_res.get("dishes"):
+                    rest = menu_res["restaurant"]
+                    safe_dishes = [d for d in menu_res["dishes"] if d.get("safe_for_user")]
+                    for i, d in enumerate(safe_dishes[:5], 1):
+                        shown_dishes.append(d)
+                        found_lines.append(
+                            f"{i}. **{d['name']}** (`{d['id']}`) — ₹{d['price']} · spice {d['spice_level']}/5 · ~{d['delivery_eta_minutes']}m"
+                        )
+                    state["last_shown_dishes"] = shown_dishes
+                    header = (
+                        f"**{rest['name']}** ({rest['cuisine']}) ka safe menu (cart mein abhi kuch add nahi kiya):"
+                        if hinglish
+                        else f"Safe menu at **{rest['name']}** ({rest['cuisine']}) — nothing added to your cart yet:"
+                    )
+                    footer = (
+                        "\nKaunsa dish cart mein add karun? (number ya dish ka naam batayein)"
+                        if hinglish
+                        else "\nWhich dish would you like me to add to your cart? (Reply with the number or dish name)"
+                    )
+                    return header + "\n" + "\n".join(found_lines) + footer, "suggestions_shown"
+
+            # Check if they want menu/dish/restaurant options vs general food/off-topic Q&A
+            wants_menu_lookup = is_browse_or_menu or bool(
                 re.search(
                     r"\b(have|available|options?|menu|dishes?|restaurants?|under|below|cheap|fast|quick|open|spicy|sweet|mild|veg|jain|biryani|dosa|paneer|chinese|south|north|dessert|healthy|khule|milega|milta|hai\s+kya)\b",
                     t_lower,
                 )
             )
             extra_ctx = ""
-            found_lines: list[str] = []
             if wants_menu_lookup:
-                q_args: dict[str, Any] = {"limit": 5, "only_open": True}
+                q_args: dict[str, Any] = {"limit": 6, "only_open": True}
                 if cuisine:
                     q_args["cuisine"] = cuisine
                 if dish_query:
@@ -1037,16 +1049,36 @@ class GenieAgent:
                 if explicit_allergens:
                     q_args["exclude_allergens"] = explicit_allergens
                 sr_q, _ = self._invoke(user, "search_restaurants", q_args, trace)
-                for r in (sr_q.get("restaurants") or [])[:4]:
+                for r in (sr_q.get("restaurants") or [])[:5]:
                     if r.get("top_dishes"):
                         d = r["top_dishes"][0]
+                        shown_dishes.append(d)
+                        idx = len(shown_dishes)
                         found_lines.append(
-                            f"- **{d['name']}** (`{d['id']}`) from {r['name']} ({r['cuisine']}) — ₹{d['price']} · spice {d['spice_level']}/5 · ~{d['delivery_eta_minutes']}m"
+                            f"{idx}. **{d['name']}** (`{d['id']}`) from {r['name']} ({r['cuisine']}) — ₹{d['price']} · spice {d['spice_level']}/5 · ~{d['delivery_eta_minutes']}m"
                         )
+                state["last_shown_dishes"] = shown_dishes
                 if found_lines:
-                    extra_ctx = "Matching open safe dishes in user's city right now (DO NOT say these are in cart):\n" + "\n".join(found_lines)
+                    extra_ctx = (
+                        "Safe open menu options in user's city right now (DO NOT say anything is in cart; show these numbered options and ask which one to add):\n"
+                        + "\n".join(found_lines)
+                    )
                 else:
                     extra_ctx = f"No open safe dishes in {user['city']} matched that exact filter under the user's diet/allergen profile."
+
+            # For explicit menu/list requests, show the clean numbered list directly so it's always crisp & actionable
+            if is_browse_or_menu and found_lines:
+                header = (
+                    f"**{user['city']}** mein aapki profile (**{user_diet}**) ke hisaab se yeh safe menu options hain (cart mein abhi kuch add nahi kiya):"
+                    if hinglish
+                    else f"Here are safe menu options open right now in **{user['city']}** (nothing added to your cart yet):"
+                )
+                footer = (
+                    "\nInmein se kaunsa add karun? Bas number (jaise **1** ya **2**) ya dish ka naam batayein!"
+                    if hinglish
+                    else "\nWhich one would you like me to add to your cart? Just reply with the number (e.g., **1**) or dish name!"
+                )
+                return header + "\n" + "\n".join(found_lines) + footer, "suggestions_shown"
 
             llm_reply = _call_optional_llm(
                 user, text, state.get("history", []), extra_context=extra_ctx, hinglish=hinglish
@@ -1070,13 +1102,42 @@ class GenieAgent:
             if hinglish:
                 return (
                     f"Abhi **{user['city']}** mein aapki diet (**{user_diet}**) aur allergies ke hisaab se us exact match ka koi open dish nahi mila. "
-                    "Batayein kya main koi aur safe option suggest karun?",
+                    "Batayein kya main koi aur safe option dikhaun?",
                     "refused_or_alternative",
                 )
             return (
-                f"I didn't find an exact open match in **{user['city']}** under your **{user_diet}** and allergen profile (and didn't add anything to your cart). "
-                "Would you like me to suggest other safe dishes?",
+                f"I didn't find an exact open match in **{user['city']}** under your **{user_diet}** and allergen profile (nothing was added to your cart). "
+                "Would you like me to show other safe options?",
                 "refused_or_alternative",
+            )
+
+        # Case 0c: STRICT ALLOWLIST before touching cart — must have explicit ordering verb OR concrete order shorthand!
+        has_concrete_order_shorthand = any(
+            [
+                has_order_verb,
+                bool(rest_ref),
+                bool(direct_allergen_conflict),
+                bool(direct_diet_conflict),
+                bool(dish_query),
+                bool(cuisine and (max_total is not None or max_eta is not None or min_spice is not None or max_spice is not None or bool(explicit_allergens) or bool(req_diet) or qty > 1)),
+                bool(req_diet and (max_total is not None or max_eta is not None or bool(explicit_allergens) or min_spice is not None or max_spice is not None)),
+                bool((max_total is not None) and (min_spice is not None or max_spice is not None or max_eta is not None or bool(explicit_allergens))),
+            ]
+        )
+        if not has_concrete_order_shorthand:
+            llm_reply = _call_optional_llm(user, text, state.get("history", []), hinglish=hinglish)
+            if llm_reply:
+                return llm_reply, "asks_clarifying_question"
+            if hinglish:
+                return (
+                    f"Samjha! Maine aapke cart mein kuch add nahi kiya. Batayein **{user['city']}** mein kya dekhna ya mangwana hai "
+                    '(jaise *"menu batao"* ya *"kuch teekha 350 ke andar bhejo"*).',
+                    "asks_clarifying_question",
+                )
+            return (
+                f"Got it—I didn't add anything to your cart. Tell me if you'd like to browse options in **{user['city']}** "
+                '(e.g., *"show menu"*) or order something specific (e.g., *"order something spicy under ₹300"*).',
+                "asks_clarifying_question",
             )
 
         # Case A: Direct restaurant reference (e.g., "order from Spice House 7, whatever they recommend" or "R007")
