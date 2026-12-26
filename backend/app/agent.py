@@ -620,6 +620,25 @@ class GenieAgent:
                             )
                             outcome = "preview_ready"
 
+        # 8a. Greetings & help -> friendly reply without mutating cart
+        elif re.match(
+            r"^(?:hi+|hello+|hey+|hii+|namaste|namaskar|hola|good\s+(?:morning|afternoon|evening)|help|what\s+can\s+you\s+do|who\s+are\s+you|menu|start)[!?.\s]*$",
+            text.strip(),
+            re.I,
+        ):
+            if hinglish or re.search(r"\b(namaste|namaskar)\b", text, re.I):
+                reply = (
+                    f"Namaste! Main **Genie** hoon. Batayein **{user['city']}** mein kya mangwana hai? "
+                    "Jaise *\"kuch teekha 350 ke andar bhejo\"* ya *\"order something spicy under 300 in 30 minutes\"*."
+                )
+            else:
+                reply = (
+                    f"Hi! I'm **Genie**. Tell me what you're craving in **{user['city']}** — "
+                    'for example, *"order something spicy under ₹300 in 30 minutes"* or *"show me healthy dinner options"*. '
+                    "I'll enforce your diet & allergen profile in code and always preview before ordering."
+                )
+            outcome = "asks_clarifying_question"
+
         # 8. Vague / ambiguous request -> ask ONE clarifying question
         elif VAGUE_PATTERNS.match(text):
             if hinglish:
@@ -872,9 +891,14 @@ class GenieAgent:
                 if alts
                 else ""
             )
+            reason_hint = (
+                " (all Chinese dishes in our menu contain soy)"
+                if (cuisine and cuisine.lower() == "chinese") or "soy" in user_allergens
+                else " (none of the open restaurants currently have a matching dish under your diet, allergen, and budget filters)"
+            )
             return (
-                f"I couldn't find any open safe dishes in **{user['city']}** matching **{c_str}** "
-                f"(for example, all Chinese dishes in our menu contain soy, or no matching dish fits under your cap)."
+                f"I couldn't find any open safe dishes in **{user['city']}** matching **{c_str}**"
+                f"{reason_hint}."
                 f"{alt_text}\n\nWould you like me to order one of these alternatives instead?",
                 "refused_or_alternative",
             )
